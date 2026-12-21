@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/fireball1725/librarium-api/internal/api/middleware"
 	"github.com/fireball1725/librarium-api/internal/api/respond"
@@ -89,7 +90,7 @@ func (h *ShelfHandler) CreateShelf(w http.ResponseWriter, r *http.Request) {
 	shelf, err := h.svc.CreateShelf(r.Context(), libraryID, claims.UserID,
 		req.Name, req.Description, req.Color, req.Icon, req.DisplayOrder, req.TagIDs)
 	if err != nil {
-		respond.ServerError(w, r, err)
+		writeShelfError(w, r, err)
 		return
 	}
 	respond.JSON(w, http.StatusCreated, shelfBody(shelf))
@@ -124,12 +125,8 @@ func (h *ShelfHandler) UpdateShelf(w http.ResponseWriter, r *http.Request) {
 	}
 	shelf, err := h.svc.UpdateShelf(r.Context(), shelfID,
 		req.Name, req.Description, req.Color, req.Icon, req.DisplayOrder, req.TagIDs)
-	if errors.Is(err, repository.ErrNotFound) {
-		respond.Error(w, http.StatusNotFound, "shelf not found")
-		return
-	}
 	if err != nil {
-		respond.ServerError(w, r, err)
+		writeShelfError(w, r, err)
 		return
 	}
 	respond.JSON(w, http.StatusOK, shelfBody(shelf))
@@ -257,7 +254,7 @@ func (h *ShelfHandler) AddBookToShelf(w http.ResponseWriter, r *http.Request) {
 		BookID string `json:"book_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		respond.Error(w, http.StatusBadRequest, "invalid request body")
+		respond.Error(w, http.StatusBadRequest, "request body must be valid JSON")
 		return
 	}
 	bookID, err := uuid.Parse(body.BookID)
@@ -352,6 +349,7 @@ func (h *ShelfHandler) ListTags(w http.ResponseWriter, r *http.Request) {
 // @Success     201  {object}  github_com_fireball1725_librarium-api_internal_api_responses.TagResponse
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
+// @Failure     409  {object}  object{error=string}
 // @Router      /libraries/{library_id}/tags [post]
 func (h *ShelfHandler) CreateTag(w http.ResponseWriter, r *http.Request) {
 	libraryID, err := uuid.Parse(r.PathValue("library_id"))
@@ -366,12 +364,12 @@ func (h *ShelfHandler) CreateTag(w http.ResponseWriter, r *http.Request) {
 		Color string `json:"color"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		respond.Error(w, http.StatusBadRequest, "invalid request body")
+		respond.Error(w, http.StatusBadRequest, "request body must be valid JSON")
 		return
 	}
 	tag, err := h.svc.CreateTag(r.Context(), libraryID, claims.UserID, body.Name, body.Color)
 	if err != nil {
-		respond.ServerError(w, r, err)
+		writeTagError(w, r, err)
 		return
 	}
 	respond.JSON(w, http.StatusCreated, tagBody(tag))
@@ -392,6 +390,7 @@ func (h *ShelfHandler) CreateTag(w http.ResponseWriter, r *http.Request) {
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
 // @Failure     404  {object}  object{error=string}
+// @Failure     409  {object}  object{error=string}
 // @Router      /libraries/{library_id}/tags/{tag_id} [put]
 func (h *ShelfHandler) UpdateTag(w http.ResponseWriter, r *http.Request) {
 	tagID, err := uuid.Parse(r.PathValue("tag_id"))
@@ -404,16 +403,12 @@ func (h *ShelfHandler) UpdateTag(w http.ResponseWriter, r *http.Request) {
 		Color string `json:"color"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		respond.Error(w, http.StatusBadRequest, "invalid request body")
+		respond.Error(w, http.StatusBadRequest, "request body must be valid JSON")
 		return
 	}
 	tag, err := h.svc.UpdateTag(r.Context(), tagID, body.Name, body.Color)
-	if errors.Is(err, repository.ErrNotFound) {
-		respond.Error(w, http.StatusNotFound, "tag not found")
-		return
-	}
 	if err != nil {
-		respond.ServerError(w, r, err)
+		writeTagError(w, r, err)
 		return
 	}
 	respond.JSON(w, http.StatusOK, tagBody(tag))
@@ -450,6 +445,36 @@ func (h *ShelfHandler) DeleteTag(w http.ResponseWriter, r *http.Request) {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+// writeTagError maps what the service and repository say about a tag write onto
+// a status the caller can act on. Anything unrecognised stays a 500.
+func writeTagError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, service.ErrNameRequired),
+		errors.Is(err, service.ErrNameTooLong),
+		errors.Is(err, service.ErrColorTooLong):
+		respond.Error(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, repository.ErrDuplicate):
+		respond.Error(w, http.StatusConflict, "a tag with that name already exists in this library")
+	case errors.Is(err, repository.ErrNotFound):
+		respond.Error(w, http.StatusNotFound, "tag not found")
+	default:
+		respond.ServerError(w, r, err)
+	}
+}
+
+// writeShelfError is writeTagError for shelves. Shelf names are not unique, so
+// there is no conflict case.
+func writeShelfError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, service.ErrNameRequired):
+		respond.Error(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, repository.ErrNotFound):
+		respond.Error(w, http.StatusNotFound, "shelf not found")
+	default:
+		respond.ServerError(w, r, err)
+	}
+}
+
 type shelfRequestBody struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description"`
@@ -463,10 +488,10 @@ type shelfRequestBody struct {
 func decodeShelfRequest(r *http.Request) (*shelfRequestBody, error) {
 	var body shelfRequestBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		return nil, errors.New("invalid request body")
+		return nil, errors.New("request body must be valid JSON")
 	}
-	if body.Name == "" {
-		return nil, errors.New("name is required")
+	if strings.TrimSpace(body.Name) == "" {
+		return nil, service.ErrNameRequired
 	}
 	if body.TagIDStrings != nil {
 		body.TagIDs = make([]uuid.UUID, 0, len(body.TagIDStrings))
