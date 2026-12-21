@@ -8811,6 +8811,9 @@ const docTemplate = `{
                                     },
                                     "series_name": {
                                         "type": "string"
+                                    },
+                                    "stored_position_end": {
+                                        "type": "number"
                                     }
                                 }
                             }
@@ -17854,6 +17857,12 @@ const docTemplate = `{
                 "book_id": {
                     "type": "string"
                 },
+                "contained_positions": {
+                    "type": "array",
+                    "items": {
+                        "type": "number"
+                    }
+                },
                 "contributors": {
                     "type": "array",
                     "items": {
@@ -17868,6 +17877,9 @@ const docTemplate = `{
                 },
                 "position_end": {
                     "description": "PositionEnd is the last volume a container covers. Null on an ordinary\nbook, which occupies one position rather than a span.",
+                    "type": "number"
+                },
+                "stored_position_end": {
                     "type": "number"
                 },
                 "subtitle": {
@@ -17893,6 +17905,9 @@ const docTemplate = `{
                 },
                 "series_name": {
                     "type": "string"
+                },
+                "stored_position_end": {
+                    "type": "number"
                 }
             }
         },

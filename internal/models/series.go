@@ -121,6 +121,9 @@ type SeriesEntry struct {
 	// was a record of its own, so a three-in-one bought as one book could only
 	// ever sit at volume one.
 	PositionEnd float64
+	// StoredPositionEnd is editable; ContainedPositions are exact component slots.
+	StoredPositionEnd  *float64
+	ContainedPositions []float64
 }
 
 // BookSeriesRef is a lightweight reference used when looking up which series a book belongs to.
@@ -130,5 +133,6 @@ type BookSeriesRef struct {
 	Position   float64   `json:"position"`
 	// PositionEnd is the last volume the book covers in this series, for an
 	// omnibus. Null on an ordinary book.
-	PositionEnd *float64 `json:"position_end"`
+	PositionEnd       *float64 `json:"position_end"`
+	StoredPositionEnd *float64 `json:"stored_position_end"`
 }

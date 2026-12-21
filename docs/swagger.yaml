@@ -290,6 +290,10 @@ definitions:
     properties:
       book_id:
         type: string
+      contained_positions:
+        items:
+          type: number
+        type: array
       contributors:
         items:
           $ref: '#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.ContributorRef'
@@ -302,6 +306,8 @@ definitions:
         description: |-
           PositionEnd is the last volume a container covers. Null on an ordinary
           book, which occupies one position rather than a span.
+        type: number
+      stored_position_end:
         type: number
       subtitle:
         type: string
@@ -321,6 +327,8 @@ definitions:
         type: string
       series_name:
         type: string
+      stored_position_end:
+        type: number
     type: object
   github_com_fireball1725_librarium-api_internal_api_responses.SeriesResponse:
     properties:
@@ -7187,6 +7195,8 @@ paths:
                   type: string
                 series_name:
                   type: string
+                stored_position_end:
+                  type: number
               type: object
             type: array
         "400":

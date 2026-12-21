@@ -621,6 +621,11 @@ func (r *SeriesRepo) ListBooks(ctx context.Context, seriesID, callerID uuid.UUID
 			-- and reads as a second volume one beside the single; this is what
 			-- lets it say "1 to 3" instead.
 			COALESCE(` + seriesSpanEndSQL("bs") + `, 0) AS position_end,
+			bs.position_end AS stored_position_end,
+			ARRAY(SELECT DISTINCT inner_bs.position
+				FROM book_contents bc
+				JOIN book_series inner_bs ON inner_bs.book_id = bc.contained_id AND inner_bs.series_id = bs.series_id
+				WHERE bc.container_id = bs.book_id ORDER BY inner_bs.position) AS contained_positions,
 			b.id, b.title, COALESCE(b.subtitle,''), mt.display_name,
 			bs.arc_id,
 			b.updated_at,
@@ -873,7 +878,7 @@ func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID,
 
 func (r *SeriesRepo) GetSeriesForBook(ctx context.Context, libraryID, bookID uuid.UUID) ([]*models.BookSeriesRef, error) {
 	q := `
-		SELECT s.id, s.name, bs.position, ` + seriesSpanEndSQL("bs") + `
+		SELECT s.id, s.name, bs.position, ` + seriesSpanEndSQL("bs") + `, bs.position_end
 		FROM series s
 		JOIN book_series bs ON bs.series_id = s.id
 		WHERE s.library_id = $1 AND bs.book_id = $2
@@ -888,7 +893,7 @@ func (r *SeriesRepo) GetSeriesForBook(ctx context.Context, libraryID, bookID uui
 	for rows.Next() {
 		var ref models.BookSeriesRef
 		var pgID pgtype.UUID
-		if err := rows.Scan(&pgID, &ref.SeriesName, &ref.Position, &ref.PositionEnd); err != nil {
+		if err := rows.Scan(&pgID, &ref.SeriesName, &ref.Position, &ref.PositionEnd, &ref.StoredPositionEnd); err != nil {
 			return nil, err
 		}
 		ref.SeriesID = uuid.UUID(pgID.Bytes)
@@ -1005,6 +1010,7 @@ func scanSeriesEntry(s scanner) (*models.SeriesEntry, error) {
 	if err := s.Scan(
 		&entry.Position,
 		&entry.PositionEnd,
+		&entry.StoredPositionEnd, &entry.ContainedPositions,
 		&pgBookID, &entry.Title, &entry.Subtitle, &entry.MediaType,
 		&pgArcID,
 		&entry.UpdatedAt,

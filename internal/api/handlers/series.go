@@ -469,7 +469,7 @@ func (h *SeriesHandler) DeleteSeriesArc(w http.ResponseWriter, r *http.Request) 
 // @Security    BearerAuth
 // @Param       library_id  path      string  true  "Library UUID"
 // @Param       book_id     path      string  true  "Book UUID"
-// @Success     200  {array}   object{series_id=string,series_name=string,position=number,position_end=number}
+// @Success     200  {array}   object{series_id=string,series_name=string,position=number,position_end=number,stored_position_end=number}
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
 // @Router      /libraries/{library_id}/books/{book_id}/series [get]
@@ -492,10 +492,11 @@ func (h *SeriesHandler) GetBookSeries(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(refs))
 	for _, ref := range refs {
 		out = append(out, map[string]any{
-			"series_id":    ref.SeriesID,
-			"series_name":  ref.SeriesName,
-			"position":     ref.Position,
-			"position_end": ref.PositionEnd,
+			"series_id":           ref.SeriesID,
+			"series_name":         ref.SeriesName,
+			"position":            ref.Position,
+			"position_end":        ref.PositionEnd,
+			"stored_position_end": ref.StoredPositionEnd,
 		})
 	}
 	respond.JSON(w, http.StatusOK, out)
@@ -1067,12 +1068,14 @@ func seriesEntryBody(e *models.SeriesEntry) map[string]any {
 		"position": e.Position,
 		// Only when it means something. Sending 0 on every ordinary book asks
 		// a client to know that 0 means "no span" rather than "ends at zero".
-		"position_end": nil,
-		"book_id":      e.BookID,
-		"title":        e.Title,
-		"subtitle":     e.Subtitle,
-		"media_type":   e.MediaType,
-		"cover_url":    coverURL,
+		"position_end":        nil,
+		"stored_position_end": e.StoredPositionEnd,
+		"contained_positions": e.ContainedPositions,
+		"book_id":             e.BookID,
+		"title":               e.Title,
+		"subtitle":            e.Subtitle,
+		"media_type":          e.MediaType,
+		"cover_url":           coverURL,
 		// So a client can draw a volume nobody has differently from one on the
 		// shelf. A series lists the whole run, gaps included.
 		"held":             e.Held,

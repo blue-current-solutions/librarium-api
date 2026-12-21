@@ -98,6 +98,31 @@ func (f *spanFixture) storedEnd(t *testing.T, bookID uuid.UUID) *float64 {
 
 func ptr(v float64) *float64 { return &v }
 
+func TestDerivedContainerEndIsNotAStoredSpan(t *testing.T) {
+	f := newSpanFixture(t, "ZZ sparse container", 5)
+	container := f.hold(t, "ZZ sparse container volume", 1, nil)
+	inside := f.hold(t, "ZZ fractional insert", 3.5, nil)
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO book_contents (container_id, contained_id, position) VALUES ($1,$2,1)`, container, inside); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.bookCount(t); got != 2 {
+		t.Fatalf("sparse container count = %d, want 2", got)
+	}
+	entries, err := f.repo.ListBooks(f.ctx, f.seriesID, uuid.Nil)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("listing entries: got %d, err %v", len(entries), err)
+	}
+	entry := entries[0]
+	if entry.BookID != container || entry.PositionEnd != 3.5 || entry.StoredPositionEnd != nil ||
+		len(entry.ContainedPositions) != 1 || entry.ContainedPositions[0] != 3.5 {
+		t.Fatalf("unexpected container entry: %+v", entry)
+	}
+	refs, err := f.repo.GetSeriesForBook(f.ctx, f.libraryID, container)
+	if err != nil || len(refs) != 1 || refs[0].PositionEnd == nil || *refs[0].PositionEnd != 3.5 || refs[0].StoredPositionEnd != nil {
+		t.Fatalf("unexpected container refs: %+v, %v", refs, err)
+	}
+}
+
 // An omnibus bought as one book covers every volume it prints.
 //
 // The reported case: a six-volume run holding "Vols. 1-3", a single volume one
