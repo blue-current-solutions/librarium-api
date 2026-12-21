@@ -6719,7 +6719,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Adds a new book to the library. A contributor can be given by name instead of contributor_id; the server uses the person with exactly that name, or creates them. location_id files the copy this adds on a shelf in the same library (400 for a place in another library); it needs an edition.\n\nWhen edition.isbn_13, edition.isbn_10 or one of edition.identifiers already belongs to an edition anywhere on this server (in any library, or on a book no library holds), no book is created. The server adds one copy of that edition to this library, attaching its book first if the library did not hold it, and answers 200 instead of 201 with matched_existing true. already_in_library says whether this library held the book before the request.\n\nA match writes nothing from the request to the existing book or edition, because they may be shared with other libraries. Instead ignored_fields lists each supplied field the existing record does not already hold: title, subtitle, description, media_type_id, contributors, tag_ids, genre_ids, and edition.\u003cname\u003e for edition fields (edition.acquired_at is always listed when sent, since the added copy carries no date). Empty fields and fields that match what is stored are not listed. To apply them, update the book, edition or copy afterwards. A new book is answered 201 with matched_existing false, already_in_library false and an empty ignored_fields.",
+                "description": "Adds a new book to the library. A contributor can be given by name instead of contributor_id; the server uses the person with exactly that name, or creates them. location_id files the copy this adds on a shelf in the same library (400 for a place in another library); it needs an edition.\n\nWhen edition.isbn_13, edition.isbn_10 or one of edition.identifiers already belongs to an edition anywhere on this server (in any library, or on a book no library holds), no book is created. The server answers 200 instead of 201 with matched_existing true. It assigns the edition to the oldest live editionless copy in this library if one exists (adopted_editionless_copy true), or inserts one copy of the edition otherwise. already_in_library says whether this library held the book before the request. A supplied location_id applies to the specific copy assigned or inserted.\n\nA match writes nothing from the request to the existing book or edition, because they may be shared with other libraries. Instead ignored_fields lists each supplied field the existing record does not already hold: title, subtitle, description, media_type_id, contributors, tag_ids, genre_ids, and edition.\u003cname\u003e for edition fields (edition.acquired_at is always listed when sent, since a match does not set the date). Empty fields and fields that match what is stored are not listed. To apply them, update the book, edition or copy afterwards. A new book is answered 201 with matched_existing, already_in_library and adopted_editionless_copy false and an empty ignored_fields.",
                 "consumes": [
                     "application/json"
                 ],
@@ -17589,8 +17589,12 @@ const docTemplate = `{
                 "added_by": {
                     "type": "string"
                 },
+                "adopted_editionless_copy": {
+                    "description": "AdoptedEditionlessCopy is true when a match assigned the edition to an\nexisting copy rather than inserting another copy.",
+                    "type": "boolean"
+                },
                 "already_in_library": {
-                    "description": "AlreadyInLibrary is true when this library held the matched book before\nthe request. One more copy was still added.",
+                    "description": "AlreadyInLibrary is true when this library held the matched book before\nthe request.",
                     "type": "boolean"
                 },
                 "contributors": {
@@ -17631,7 +17635,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "matched_existing": {
-                    "description": "MatchedExisting is true when the request matched an edition already in\nthe database and added a copy of it instead of creating a book.",
+                    "description": "MatchedExisting is true when the request matched an edition already in\nthe database and recorded a copy of it instead of creating a book.",
                     "type": "boolean"
                 },
                 "media_type": {

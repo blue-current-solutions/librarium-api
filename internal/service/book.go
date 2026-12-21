@@ -144,7 +144,7 @@ type BookRequest struct {
 }
 
 // CreateBook adds a book to a library, or, when the request's ISBN or another
-// identifier already belongs to an edition, one more copy of that edition.
+// identifier already belongs to an edition, records a copy of that edition.
 //
 // The match is global: an edition in another library, or on a work no library
 // holds any more, is reused rather than duplicated, since it is the same
@@ -255,57 +255,47 @@ func (s *BookService) CreateBook(ctx context.Context, libraryID, callerID uuid.U
 		}
 	}
 
+	book, err := s.books.FindByIDInTx(ctx, tx, bookID, callerID, libraryID)
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("committing transaction: %w", err)
 	}
 	if newEditionID != uuid.Nil {
 		s.saveLookupAnswers(ctx, newEditionID, req.Edition)
 	}
-
-	book, err := s.books.FindByID(ctx, bookID, callerID, libraryID)
-	if err != nil {
-		return nil, err
-	}
 	return &CreateBookResult{Book: book, IgnoredFields: make([]string, 0)}, nil
 }
 
 // addCopyOfExisting is CreateBook for a request whose edition already exists:
-// it records one more copy of that edition in this library, attaching the
-// work first if the library did not hold it.
+// it assigns the edition to an editionless copy or inserts one new copy.
 func (s *BookService) addCopyOfExisting(ctx context.Context, libraryID, callerID uuid.UUID, req BookRequest, existing *models.BookEdition) (*CreateBookResult, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	added, err := s.libraryBooks.AddBookToLibrary(ctx, tx, libraryID, existing.BookID, &callerID)
+	if err := s.libraryBooks.LockBookForCopy(ctx, tx, existing.BookID); err != nil {
+		return nil, err
+	}
+	existing, err = s.editions.LockEditionForCopy(ctx, tx, existing.BookID, existing.ID)
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("committing transaction: %w", err)
+	alreadyHeld, adopted, err := s.libraryBooks.AddOrAdoptEditionCopy(ctx, tx, libraryID, existing.BookID, existing.ID, callerID, req.LocationID)
+	if err != nil {
+		return nil, err
 	}
-	// When the work was just attached this gives that copy the edition;
-	// when the library already held it, this is the second copy.
-	if err := s.editions.IncrementCopyCount(ctx, libraryID, existing.ID); err != nil {
-		return nil, fmt.Errorf("incrementing copy count: %w", err)
-	}
-	if req.LocationID != nil {
-		if err := s.locations.PlaceNewestCopy(ctx, nil, libraryID, existing.ID, *req.LocationID); err != nil {
-			return nil, err
-		}
-	}
-	// The lookup that found it is as good for the existing edition,
-	// and fills in answers for editions added before they were kept.
-	s.saveLookupAnswers(ctx, existing.ID, req.Edition)
-
-	book, err := s.books.FindByID(ctx, existing.BookID, callerID, libraryID)
+	// Build the full response before committing so a failed read/comparison
+	// rolls back the holding, including any edition assignment or shelf move.
+	book, err := s.books.FindByIDInTx(ctx, tx, existing.BookID, callerID, libraryID)
 	if err != nil {
 		return nil, err
 	}
 	var idErr error
 	ignored := unappliedFields(req, book, existing, func(id models.EditionIdentifierInput) bool {
-		e, err := s.editions.FindByIdentifier(ctx, id.Scheme, id.Value)
+		e, err := s.editions.FindByIdentifierInTx(ctx, tx, id.Scheme, id.Value)
 		if err != nil && !errors.Is(err, repository.ErrNotFound) {
 			idErr = err
 		}
@@ -314,11 +304,17 @@ func (s *BookService) addCopyOfExisting(ctx context.Context, libraryID, callerID
 	if idErr != nil {
 		return nil, fmt.Errorf("comparing identifiers: %w", idErr)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
+	// Provider answers are a best-effort cache, not a reason to fail the add.
+	s.saveLookupAnswers(ctx, existing.ID, req.Edition)
 	return &CreateBookResult{
-		Book:             book,
-		MatchedExisting:  true,
-		AlreadyInLibrary: !added,
-		IgnoredFields:    ignored,
+		Book:                   book,
+		MatchedExisting:        true,
+		AlreadyInLibrary:       alreadyHeld,
+		AdoptedEditionlessCopy: adopted,
+		IgnoredFields:          ignored,
 	}, nil
 }
 

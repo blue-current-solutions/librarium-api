@@ -198,11 +198,14 @@ type BookResponse struct {
 type CreateBookResponse struct {
 	BookResponse
 	// MatchedExisting is true when the request matched an edition already in
-	// the database and added a copy of it instead of creating a book.
+	// the database and recorded a copy of it instead of creating a book.
 	MatchedExisting bool `json:"matched_existing"`
 	// AlreadyInLibrary is true when this library held the matched book before
-	// the request. One more copy was still added.
+	// the request.
 	AlreadyInLibrary bool `json:"already_in_library"`
+	// AdoptedEditionlessCopy is true when a match assigned the edition to an
+	// existing copy rather than inserting another copy.
+	AdoptedEditionlessCopy bool `json:"adopted_editionless_copy"`
 	// IgnoredFields names each supplied field the existing record does not
 	// hold, since a match writes nothing to the existing book or edition.
 	// Request JSON names; edition fields are "edition.<name>". Always an array.

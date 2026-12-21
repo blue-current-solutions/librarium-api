@@ -22,8 +22,8 @@ func TestCreateBookBodySaysWhetherItMatched(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Errorf("new book: status %d, want 201", status)
 	}
-	if body["matched_existing"] != false || body["already_in_library"] != false {
-		t.Errorf("new book: matched %v already %v, want false, false", body["matched_existing"], body["already_in_library"])
+	if body["matched_existing"] != false || body["already_in_library"] != false || body["adopted_editionless_copy"] != false {
+		t.Errorf("new book: matched/already/adopted flags should all be false: %v", body)
 	}
 	// nil must still marshal as [] for the clients.
 	if raw, _ := json.Marshal(body["ignored_fields"]); string(raw) != "[]" {
@@ -31,7 +31,7 @@ func TestCreateBookBodySaysWhetherItMatched(t *testing.T) {
 	}
 
 	status, body = createBookBody(&service.CreateBookResult{
-		Book: book, MatchedExisting: true, AlreadyInLibrary: true, IgnoredFields: []string{"title"},
+		Book: book, MatchedExisting: true, AlreadyInLibrary: true, AdoptedEditionlessCopy: true, IgnoredFields: []string{"title"},
 	})
 	if status != http.StatusOK {
 		t.Errorf("matched: status %d, want 200", status)
@@ -39,8 +39,8 @@ func TestCreateBookBodySaysWhetherItMatched(t *testing.T) {
 	if body["id"] != book.ID || body["title"] != "Original Title" {
 		t.Errorf("matched: body is not the existing book: %v", body)
 	}
-	if body["matched_existing"] != true || body["already_in_library"] != true {
-		t.Errorf("matched: matched %v already %v, want true, true", body["matched_existing"], body["already_in_library"])
+	if body["matched_existing"] != true || body["already_in_library"] != true || body["adopted_editionless_copy"] != true {
+		t.Errorf("adopted copy: matched/already/adopted flags should all be true: %v", body)
 	}
 	if raw, _ := json.Marshal(body["ignored_fields"]); string(raw) != `["title"]` {
 		t.Errorf("matched: ignored_fields %s, want [\"title\"]", raw)

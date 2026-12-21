@@ -272,16 +272,41 @@ func (r *EditionRepo) FindByISBNInLibrary(ctx context.Context, libraryID uuid.UU
 // FindByIdentifier is FindByISBN for any identifier scheme: the edition
 // holding it anywhere, regardless of library.
 func (r *EditionRepo) FindByIdentifier(ctx context.Context, scheme, value string) (*models.BookEdition, error) {
+	return r.findByIdentifier(ctx, r.db, scheme, value)
+}
+
+func (r *EditionRepo) FindByIdentifierInTx(ctx context.Context, tx pgx.Tx, scheme, value string) (*models.BookEdition, error) {
+	return r.findByIdentifier(ctx, tx, scheme, value)
+}
+
+func (r *EditionRepo) findByIdentifier(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, scheme, value string) (*models.BookEdition, error) {
 	q := `SELECT ` + beEditionColumns + `
 		FROM book_editions be
 		JOIN edition_identifiers ei ON ei.edition_id = be.id
 		WHERE ei.scheme = $1 AND ei.value = $2`
-	e, err := scanEdition(r.db.QueryRow(ctx, q, normaliseScheme(scheme), strings.TrimSpace(value)))
+	e, err := scanEdition(db.QueryRow(ctx, q, normaliseScheme(scheme), strings.TrimSpace(value)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("finding edition by identifier: %w", err)
+	}
+	return e, nil
+}
+
+// LockEditionForCopy refreshes the matched edition and keeps it from being
+// deleted or moved to another work before the copy write commits.
+func (r *EditionRepo) LockEditionForCopy(ctx context.Context, tx pgx.Tx, bookID, editionID uuid.UUID) (*models.BookEdition, error) {
+	q := `SELECT ` + beEditionColumns + ` FROM book_editions be
+		WHERE be.id = $1 AND be.book_id = $2 FOR SHARE`
+	e, err := scanEdition(tx.QueryRow(ctx, q, editionID, bookID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("locking edition for copy: %w", err)
 	}
 	return e, nil
 }

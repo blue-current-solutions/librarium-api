@@ -13,7 +13,7 @@ import (
 // CreateBookResult is what CreateBook did, not only the book it ended on.
 //
 // A create whose ISBN or identifier matches an edition already in the database
-// adds a copy of that edition rather than a second record of the same printing.
+// records a copy of that edition rather than a second record of the same printing.
 // That used to look exactly like a create, so a client that sent a new title
 // was told "201, here is your book" and handed back the old title. These fields
 // say what happened instead.
@@ -24,9 +24,12 @@ type CreateBookResult struct {
 	// work rather than a new one.
 	MatchedExisting bool
 	// AlreadyInLibrary is true when the library held the matched work before
-	// this request. The request still added one more copy of the edition.
+	// this request.
 	// Always false when MatchedExisting is false.
 	AlreadyInLibrary bool
+	// AdoptedEditionlessCopy is true when a match assigned the edition to an
+	// existing copy rather than inserting a new one.
+	AdoptedEditionlessCopy bool
 	// IgnoredFields names each field the request supplied that the existing
 	// record does not hold, using the request's JSON names (edition fields as
 	// "edition.<name>"). Nothing is written to the existing work or edition:
@@ -91,8 +94,7 @@ func unappliedFields(req BookRequest, book *models.Book, edition *models.BookEdi
 	if e.NarratorContributorID != nil && (edition.NarratorContributorID == nil || *e.NarratorContributorID != *edition.NarratorContributorID) {
 		out = append(out, "edition.narrator_contributor_id")
 	}
-	// The copy added for a matched edition carries no acquisition date; set it
-	// on the copy afterwards.
+	// The match does not set the copy's acquisition date; set it afterwards.
 	if e.AcquiredAt != nil {
 		out = append(out, "edition.acquired_at")
 	}
