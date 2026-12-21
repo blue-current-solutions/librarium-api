@@ -7771,7 +7771,18 @@ const docTemplate = `{
                         }
                     },
                     "502": {
-                        "description": "Bad Gateway",
+                        "description": "Cover host unreachable, returned an error, or sent something other than an image",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "error": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    },
+                    "504": {
+                        "description": "Cover host took too long to respond",
                         "schema": {
                             "type": "object",
                             "properties": {

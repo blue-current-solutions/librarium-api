@@ -24,6 +24,31 @@ import (
 // It is not a failure and should not trigger River retries.
 var ErrNoUpdate = errors.New("no update")
 
+// ErrCoverFetchFailed is returned by ProcessBook when providers offered cover
+// URLs and every one failed to download. It is a failure, not "no update": the
+// book was meant to get a cover and didn't. It is not retried either, since a
+// 404 or a page that isn't an image won't heal on its own; a manual re-fetch
+// is the way to try again.
+var ErrCoverFetchFailed = errors.New("every cover URL failed")
+
+// fetchFirstCover tries covers in priority order and stops at the first one
+// that downloads. The top-priority URL (e.g. a Google Books thumbnail) can
+// 403 or 404, and falling through to the next provider beats giving up. When
+// all fail the error names each source and why, so the batch item says more
+// than "failed".
+func fetchFirstCover(covers []providers.CoverOption, fetch func(providers.CoverOption) error) error {
+	reasons := make([]string, 0, len(covers))
+	for _, c := range covers {
+		err := fetch(c)
+		if err == nil {
+			return nil
+		}
+		slog.Warn("cover fetch failed during enrichment", "source", c.Source, "url", c.CoverURL, "error", err)
+		reasons = append(reasons, fmt.Sprintf("%s: %v", c.Source, err))
+	}
+	return fmt.Errorf("%w: %s", ErrCoverFetchFailed, strings.Join(reasons, "; "))
+}
+
 // MetadataWorker enriches a single book with metadata from configured providers.
 // It is enqueued by the import worker (when EnrichMetadata=true) and can also
 // be enqueued manually from the API for individual books.
@@ -68,6 +93,10 @@ func (w *MetadataWorker) Work(ctx context.Context, job *river.Job[models.Metadat
 	args := job.Args
 	slog.Info("metadata enrichment started", "book_id", args.BookID, "force", args.Force, "cover_only", args.CoverOnly)
 	err := w.ProcessBook(ctx, args.BookID, args.CallerID, args.Force, args.CoverOnly)
+	if errors.Is(err, ErrCoverFetchFailed) {
+		// Record the failure on the job without River retrying it.
+		return river.JobCancel(err)
+	}
 	if err != nil && !errors.Is(err, ErrNoUpdate) {
 		return err // only real errors cause River retries
 	}
@@ -156,21 +185,17 @@ func (w *MetadataWorker) ProcessBook(ctx context.Context, bookID, callerID uuid.
 		return nil
 	}
 	if !hasCover || force {
-		// Try covers in priority order until one downloads successfully —
-		// the top-priority URL (e.g. Google Books thumbnail) can 403/404, and
-		// falling through to the next provider is better than giving up.
-		fetched := false
-		for _, cover := range merged.Covers {
-			if err := w.bookSvc.FetchCoverFromURL(ctx, bookID, callerID, cover.CoverURL); err != nil {
-				slog.Warn("cover fetch failed during enrichment",
-					"book_id", bookID, "source", cover.Source, "url", cover.CoverURL, "error", err)
-				continue
+		err := fetchFirstCover(merged.Covers, func(c providers.CoverOption) error {
+			return w.bookSvc.FetchCoverFromURL(ctx, bookID, callerID, c.CoverURL)
+		})
+		if err != nil {
+			slog.Warn("every cover URL failed during enrichment", "book_id", bookID, "error", err)
+			if !coverOnly {
+				// The metadata above did land; say so, or a failed item
+				// reads as though nothing changed.
+				return fmt.Errorf("metadata updated, but %w", err)
 			}
-			fetched = true
-			break
-		}
-		if !fetched && coverOnly {
-			return ErrNoUpdate // every provider's URL failed — treat as no-change
+			return err
 		}
 	} else if coverOnly {
 		// Already has a cover and not forcing — nothing changed.
