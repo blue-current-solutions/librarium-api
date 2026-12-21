@@ -63,6 +63,9 @@ type SeriesRef struct {
 	SeriesID   uuid.UUID `json:"series_id"`
 	SeriesName string    `json:"series_name"`
 	Position   float64   `json:"position"`
+	// PositionEnd is the last volume the book covers in this series, for an
+	// omnibus. Null on an ordinary book.
+	PositionEnd *float64 `json:"position_end"`
 }
 
 // ShelfRef is a shelf reference embedded in a book response.

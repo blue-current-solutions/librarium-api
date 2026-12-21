@@ -116,9 +116,10 @@ type SeriesEntry struct {
 	// PositionEnd is the last volume a container covers, for an omnibus or a
 	// bind-up. Zero for an ordinary book, which occupies one position.
 	//
-	// Derived from book_contents rather than stored: the contained rows carry
-	// their own positions already, so a second column would be a copy that can
-	// disagree with them.
+	// The larger of what was stored on the membership and what book_contents
+	// implies. Derivation alone only worked when every volume an omnibus holds
+	// was a record of its own, so a three-in-one bought as one book could only
+	// ever sit at volume one.
 	PositionEnd float64
 }
 
@@ -127,4 +128,7 @@ type BookSeriesRef struct {
 	SeriesID   uuid.UUID `json:"series_id"`
 	SeriesName string    `json:"series_name"`
 	Position   float64   `json:"position"`
+	// PositionEnd is the last volume the book covers in this series, for an
+	// omnibus. Null on an ordinary book.
+	PositionEnd *float64 `json:"position_end"`
 }

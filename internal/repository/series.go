@@ -91,6 +91,12 @@ func seriesStatusCountExpr(callerArg int, status string) string {
 // of the run either way. A container covers what it holds, so owning only the
 // three-in-one counts as three, which is what the ownership rule already says
 // on the Books page.
+//
+// A stored span counts the same way. An omnibus whose volumes are not records
+// of their own says what it covers through book_series.position_end instead,
+// and every whole volume from its start to its end is covered. Half positions
+// inside the span are not: they are side stories, and a "Vols. 1-3" says
+// nothing about whether it prints volume 2.5.
 // seriesGenresSubquery reads a series' genres from the shared vocabulary.
 //
 // It replaced the free-text column of the same name, which was never checked
@@ -119,6 +125,11 @@ const seriesBookCountValue = `(
 	             CROSS JOIN LATERAL (
 	                     SELECT bs2.position
 	                 UNION
+	                     SELECT span.p
+	                       FROM generate_series(ceil(bs2.position), bs2.position_end) AS span(p)
+	                 UNION
+	                     SELECT bs2.position_end WHERE bs2.position_end IS NOT NULL
+	                 UNION
 	                     SELECT within.position
 	                       FROM book_contents bc
 	                       JOIN book_series within
@@ -130,6 +141,32 @@ const seriesBookCountValue = `(
 	       )`
 
 const seriesBookCountExpr = seriesBookCountValue + ` AS book_count`
+
+// seriesSpanEndSQL is the last volume a membership covers, or NULL when it
+// covers only its own position. bs is the alias of the book_series row.
+//
+// Two sources, and the larger wins. The stored end is what a reader typed for
+// an omnibus bought as one book. The derived end comes from book_contents, for
+// a container whose volumes are records of their own; it is restricted to this
+// series so an anthology drawing from several runs does not claim a span in a
+// run it only partly holds. Neither is a copy of the other, so neither is
+// dropped: a container can hold records for volumes one and two and still be
+// stored as running to three.
+func seriesSpanEndSQL(bs string) string {
+	return `(
+		SELECT CASE WHEN max(span.p) > ` + bs + `.position THEN max(span.p) END
+		  FROM (
+		        SELECT ` + bs + `.position_end AS p
+		    UNION ALL
+		        SELECT inner_bs.position
+		          FROM book_contents bc
+		          JOIN book_series inner_bs
+		            ON inner_bs.book_id = bc.contained_id
+		           AND inner_bs.series_id = ` + bs + `.series_id
+		         WHERE bc.container_id = ` + bs + `.book_id
+		  ) span
+	)`
+}
 
 // ─── Series CRUD ──────────────────────────────────────────────────────────────
 
@@ -580,17 +617,8 @@ func (r *SeriesRepo) ListBooks(ctx context.Context, seriesID, callerID uuid.UUID
 			bs.position,
 			-- The span a container covers. A three-in-one sits at volume one
 			-- and reads as a second volume one beside the single; this is what
-			-- lets it say "1 to 3" instead. Restricted to this series so an
-			-- anthology drawing from several runs does not claim a span in a
-			-- run it only partly holds.
-			COALESCE((
-				SELECT max(inner_bs.position)
-				  FROM book_contents bc
-				  JOIN book_series inner_bs
-				    ON inner_bs.book_id = bc.contained_id
-				   AND inner_bs.series_id = bs.series_id
-				 WHERE bc.container_id = b.id
-			), 0) AS position_end,
+			-- lets it say "1 to 3" instead.
+			COALESCE(` + seriesSpanEndSQL("bs") + `, 0) AS position_end,
 			b.id, b.title, COALESCE(b.subtitle,''), mt.display_name,
 			bs.arc_id,
 			b.updated_at,
@@ -762,12 +790,35 @@ func (r *SeriesRepo) ListOrphanBooks(ctx context.Context, libraryID uuid.UUID, m
 	return out, rows.Err()
 }
 
-func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64) error {
+// SpanEnd says what an upsert does to a membership's stored end volume.
+//
+// The zero value leaves it alone, which is what every caller that only knows a
+// position wants: auto-match and bulk create re-place a book without knowing
+// whether somebody recorded it as an omnibus, and must not wipe that.
+type SpanEnd struct {
+	// Set says the caller is stating the end, not leaving it.
+	Set bool
+	// Value is the end. Nil with Set clears it.
+	Value *float64
+}
+
+// UpsertBook places a book in a series.
+//
+// When the end is left alone and the position moves to or past it, the stored
+// end is dropped rather than refused: the reader moved the start, and a span
+// that now ends before it began says nothing. Refusing would turn a position
+// edit into an error about a field the caller never sent.
+func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, end SpanEnd) error {
 	_, err := r.db.Exec(ctx, `
-		INSERT INTO book_series (book_id, series_id, position)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (book_id, series_id) DO UPDATE SET position = EXCLUDED.position`,
-		bookID, seriesID, position,
+		INSERT INTO book_series (book_id, series_id, position, position_end)
+		VALUES ($1, $2, $3, CASE WHEN $4 THEN $5::numeric END)
+		ON CONFLICT (book_id, series_id) DO UPDATE SET
+			position = EXCLUDED.position,
+			position_end = CASE
+				WHEN $4 THEN EXCLUDED.position_end
+				WHEN book_series.position_end > EXCLUDED.position THEN book_series.position_end
+			END`,
+		bookID, seriesID, position, end.Set, end.Value,
 	)
 	if err != nil {
 		return fmt.Errorf("upserting series book: %w", err)
@@ -776,8 +827,8 @@ func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID,
 }
 
 func (r *SeriesRepo) GetSeriesForBook(ctx context.Context, libraryID, bookID uuid.UUID) ([]*models.BookSeriesRef, error) {
-	const q = `
-		SELECT s.id, s.name, bs.position
+	q := `
+		SELECT s.id, s.name, bs.position, ` + seriesSpanEndSQL("bs") + `
 		FROM series s
 		JOIN book_series bs ON bs.series_id = s.id
 		WHERE s.library_id = $1 AND bs.book_id = $2
@@ -792,7 +843,7 @@ func (r *SeriesRepo) GetSeriesForBook(ctx context.Context, libraryID, bookID uui
 	for rows.Next() {
 		var ref models.BookSeriesRef
 		var pgID pgtype.UUID
-		if err := rows.Scan(&pgID, &ref.SeriesName, &ref.Position); err != nil {
+		if err := rows.Scan(&pgID, &ref.SeriesName, &ref.Position, &ref.PositionEnd); err != nil {
 			return nil, err
 		}
 		ref.SeriesID = uuid.UUID(pgID.Bytes)

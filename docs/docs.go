@@ -8803,6 +8803,9 @@ const docTemplate = `{
                                     "position": {
                                         "type": "number"
                                     },
+                                    "position_end": {
+                                        "type": "number"
+                                    },
                                     "series_id": {
                                         "type": "string"
                                     },
@@ -12009,7 +12012,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Sets the position of a book within a series (insert or update). When ` + "`" + `arc_id` + "`" + ` is present in the body the book is also assigned to that arc; pass an empty string to clear an existing arc assignment without changing it implicitly.",
+                "description": "Sets the position of a book within a series (insert or update). When ` + "`" + `arc_id` + "`" + ` is present in the body the book is also assigned to that arc; pass an empty string to clear an existing arc assignment without changing it implicitly. ` + "`" + `position_end` + "`" + ` is the last volume the book covers, for an omnibus: a number sets it, null clears it, and leaving it out keeps what was stored. It must not be less than ` + "`" + `position` + "`" + `; equal to it means no span.",
                 "consumes": [
                     "application/json"
                 ],
@@ -12033,7 +12036,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Book position and optional arc",
+                        "description": "Book position, optional end volume and optional arc",
                         "name": "body",
                         "in": "body",
                         "required": true,
@@ -12047,6 +12050,9 @@ const docTemplate = `{
                                     "type": "string"
                                 },
                                 "position": {
+                                    "type": "number"
+                                },
+                                "position_end": {
                                     "type": "number"
                                 }
                             }
@@ -17854,6 +17860,10 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "position": {
+                    "type": "number"
+                },
+                "position_end": {
+                    "description": "PositionEnd is the last volume the book covers in this series, for an\nomnibus. Null on an ordinary book.",
                     "type": "number"
                 },
                 "series_id": {

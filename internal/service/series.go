@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -112,11 +113,46 @@ func (s *SeriesService) ListSeriesBooks(ctx context.Context, seriesID, callerID 
 	return s.series.ListBooks(ctx, seriesID, callerID)
 }
 
+// ErrSpanEndsBeforeStart is returned when an end volume comes before the
+// position it is meant to run from.
+var ErrSpanEndsBeforeStart = errors.New("position_end must be greater than position")
+
+// NormaliseSpanEnd checks an end volume against its start.
+//
+// An end equal to the start is a span of one, which is just the position, so
+// it is stored as no span rather than refused: a reader who types "1" into
+// both boxes for a single volume has not made a mistake worth a 400. An end
+// before the start is refused, because there is no reading of it that is not
+// a typo, and guessing which number was meant would be worse.
+func NormaliseSpanEnd(position float64, end *float64) (*float64, error) {
+	if end == nil {
+		return nil, nil
+	}
+	switch {
+	case *end < position:
+		return nil, ErrSpanEndsBeforeStart
+	case *end == position:
+		return nil, nil
+	}
+	v := *end
+	return &v, nil
+}
+
 // UpsertSeriesBook places a book at a given position within the series. If
 // arcID is non-nil it also assigns the book to that arc (or unassigns when
 // arcID points at a zero UUID — see handler decoding).
-func (s *SeriesService) UpsertSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, arcID *uuid.UUID) error {
-	if err := s.series.UpsertBook(ctx, seriesID, bookID, position); err != nil {
+//
+// end.Set says the caller is stating the last volume the book covers, for an
+// omnibus; left unset, whatever was stored stays.
+func (s *SeriesService) UpsertSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, end repository.SpanEnd, arcID *uuid.UUID) error {
+	if end.Set {
+		v, err := NormaliseSpanEnd(position, end.Value)
+		if err != nil {
+			return err
+		}
+		end.Value = v
+	}
+	if err := s.series.UpsertBook(ctx, seriesID, bookID, position, end); err != nil {
 		return err
 	}
 	if arcID != nil {
@@ -230,7 +266,7 @@ type SeriesMatchApply struct {
 func (s *SeriesService) ApplyMatches(ctx context.Context, seriesID uuid.UUID, matches []SeriesMatchApply) (int, error) {
 	n := 0
 	for _, m := range matches {
-		if err := s.series.UpsertBook(ctx, seriesID, m.BookID, m.Position); err != nil {
+		if err := s.series.UpsertBook(ctx, seriesID, m.BookID, m.Position, repository.SpanEnd{}); err != nil {
 			return n, fmt.Errorf("applying match (book=%s, pos=%g): %w", m.BookID, m.Position, err)
 		}
 		n++
@@ -347,7 +383,7 @@ func (s *SeriesService) BulkCreateSeries(ctx context.Context, libraryID, callerI
 			return out, fmt.Errorf("creating series %q: %w", item.Name, err)
 		}
 		for _, b := range item.Books {
-			if err := s.series.UpsertBook(ctx, ser.ID, b.BookID, b.Position); err != nil {
+			if err := s.series.UpsertBook(ctx, ser.ID, b.BookID, b.Position, repository.SpanEnd{}); err != nil {
 				return out, fmt.Errorf("adding book %s to series %q: %w", b.BookID, item.Name, err)
 			}
 		}

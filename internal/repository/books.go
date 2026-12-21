@@ -242,7 +242,8 @@ func booksSelect(userStatusArg, loanLibraryArg int, loanLibraryIsSet, scoped boo
 		(
 			SELECT COALESCE(
 				json_agg(
-					json_build_object('series_id', s.id, 'series_name', s.name, 'position', bs.position)
+					json_build_object('series_id', s.id, 'series_name', s.name, 'position', bs.position,
+						'position_end', ` + seriesSpanEndSQL("bs") + `)
 					ORDER BY bs.position, s.name
 				),
 				'[]'::json
