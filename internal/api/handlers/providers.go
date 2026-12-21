@@ -9,6 +9,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fireball1725/librarium-api/internal/api/middleware"
@@ -324,17 +326,42 @@ func (h *ProviderHandler) SetProviderOrder(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// searchRequestTimeout bounds a title or series search request as a whole.
+// The registry gives up on providers sooner than this (searchOverallDeadline,
+// 10s) and this is only the backstop; both have to stay below the server's 15s
+// WriteTimeout in cmd/api/main.go, or the connection is cut before the handler
+// can say which providers didn't answer.
+const searchRequestTimeout = 12 * time.Second
+
+// BookSearchReport is what GET /lookup/books returns with include_providers=true.
+type BookSearchReport struct {
+	Results   []*providers.BookResult    `json:"results"`
+	Providers []providers.ProviderStatus `json:"providers"`
+}
+
+// SeriesSearchReport is what GET /lookup/series returns with include_providers=true.
+type SeriesSearchReport struct {
+	Results   []providers.SeriesResult   `json:"results"`
+	Providers []providers.ProviderStatus `json:"providers"`
+}
+
 // SearchBooks godoc
 //
 // @Summary     Search books across providers
 // @Description Queries all enabled providers for books matching the freetext query.
+// @Description
+// @Description By default the response is the array of results. With include_providers=true it is a BookSearchReport instead, {results, providers}, where providers has one entry per enabled provider with status answered, no_record, error or missed (no answer before the deadline), so a client can tell "nothing matched" apart from "a provider couldn't be reached".
+// @Description
+// @Description When providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the BookSearchReport.
 // @Tags        lookup
 // @Produce     json
 // @Security    BearerAuth
-// @Param       q    query     string  true  "Search query"
+// @Param       q                  query     string  true   "Search query"
+// @Param       include_providers  query     bool    false  "Return {results, providers} instead of a bare array"
 // @Success     200  {array}   providers.BookResult
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
+// @Failure     502  {object}  object{error=string,code=string,data=BookSearchReport}
 // @Router      /lookup/books [get]
 func (h *ProviderHandler) SearchBooks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
@@ -346,10 +373,10 @@ func (h *ProviderHandler) SearchBooks(w http.ResponseWriter, r *http.Request) {
 	slog.InfoContext(r.Context(), "SearchBooks handler entered", "query", q)
 	start := time.Now()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), searchRequestTimeout)
 	defer cancel()
 
-	results := h.svc.SearchBooks(ctx, q)
+	results, statuses := h.svc.SearchBooksReport(ctx, q)
 	if results == nil {
 		results = []*providers.BookResult{}
 	}
@@ -360,20 +387,28 @@ func (h *ProviderHandler) SearchBooks(w http.ResponseWriter, r *http.Request) {
 		"elapsed", time.Since(start).String(),
 		"ctx_err", ctx.Err(),
 	)
-	respond.JSON(w, http.StatusOK, results)
+	writeSearch(w, r, results, statuses, func(st []providers.ProviderStatus) any {
+		return BookSearchReport{Results: results, Providers: st}
+	})
 }
 
 // SearchSeries godoc
 //
 // @Summary     Search series across providers
 // @Description Queries enabled providers for series matching the search term.
+// @Description
+// @Description By default the response is the array of results. With include_providers=true it is a SeriesSearchReport instead, {results, providers}, with one status per enabled provider, the same as title search.
+// @Description
+// @Description When providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the SeriesSearchReport.
 // @Tags        lookup
 // @Produce     json
 // @Security    BearerAuth
-// @Param       q    query     string  true  "Search query"
+// @Param       q                  query     string  true   "Search query"
+// @Param       include_providers  query     bool    false  "Return {results, providers} instead of a bare array"
 // @Success     200  {array}   providers.SeriesResult
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
+// @Failure     502  {object}  object{error=string,code=string,data=SeriesSearchReport}
 // @Router      /lookup/series [get]
 func (h *ProviderHandler) SearchSeries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
@@ -382,9 +417,60 @@ func (h *ProviderHandler) SearchSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results := h.svc.SearchSeries(r.Context(), q)
+	ctx, cancel := context.WithTimeout(r.Context(), searchRequestTimeout)
+	defer cancel()
+
+	results, statuses := h.svc.SearchSeriesReport(ctx, q)
 	if results == nil {
 		results = []providers.SeriesResult{}
 	}
+	writeSearch(w, r, results, statuses, func(st []providers.ProviderStatus) any {
+		return SeriesSearchReport{Results: results, Providers: st}
+	})
+}
+
+// writeSearch answers a title or series search.
+//
+// The bare array stays the default because web, iOS and MCP all read it;
+// include_providers=true opts in to the report. A search where every provider
+// failed is a 502 either way: answering it with an empty 200 is what made an
+// outage look like "nothing found", and a client that only knows the array
+// still shows the error message.
+func writeSearch[T any](w http.ResponseWriter, r *http.Request, results []T, statuses []providers.ProviderStatus, report func([]providers.ProviderStatus) any) {
+	if statuses == nil {
+		statuses = []providers.ProviderStatus{}
+	}
+	if providers.NoneReached(statuses) {
+		respond.ErrorCodeData(w, http.StatusBadGateway, "providers_unavailable",
+			unreachableMessage(statuses), report(statuses))
+		return
+	}
+	if include, _ := strconv.ParseBool(r.URL.Query().Get("include_providers")); include {
+		respond.JSON(w, http.StatusOK, report(statuses))
+		return
+	}
 	respond.JSON(w, http.StatusOK, results)
+}
+
+// unreachableMessage names the providers a search couldn't reach, in words a
+// person can read, because the iOS client shows an error body as it is.
+func unreachableMessage(statuses []providers.ProviderStatus) string {
+	names := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		name := st.DisplayName
+		if name == "" {
+			name = st.Name
+		}
+		names = append(names, name)
+	}
+	var list string
+	switch len(names) {
+	case 1:
+		list = names[0]
+	case 2:
+		list = names[0] + " or " + names[1]
+	default:
+		list = strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
+	}
+	return "Couldn't reach " + list + ", so the search didn't run. Try again in a moment."
 }

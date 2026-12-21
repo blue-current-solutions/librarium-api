@@ -1420,6 +1420,17 @@ definitions:
       opt_in:
         type: boolean
     type: object
+  internal_api_handlers.BookSearchReport:
+    properties:
+      providers:
+        items:
+          $ref: '#/definitions/github_com_fireball1725_librarium-api_internal_providers.ProviderStatus'
+        type: array
+      results:
+        items:
+          $ref: '#/definitions/github_com_fireball1725_librarium-api_internal_providers.BookResult'
+        type: array
+    type: object
   internal_api_handlers.EventView:
     properties:
       content:
@@ -1592,6 +1603,17 @@ definitions:
         type: string
       next_fire_at:
         type: string
+    type: object
+  internal_api_handlers.SeriesSearchReport:
+    properties:
+      providers:
+        items:
+          $ref: '#/definitions/github_com_fireball1725_librarium-api_internal_providers.ProviderStatus'
+        type: array
+      results:
+        items:
+          $ref: '#/definitions/github_com_fireball1725_librarium-api_internal_providers.SeriesResult'
+        type: array
     type: object
   internal_api_handlers.SteeringView:
     properties:
@@ -10622,13 +10644,22 @@ paths:
       - copies
   /lookup/books:
     get:
-      description: Queries all enabled providers for books matching the freetext query.
+      description: |-
+        Queries all enabled providers for books matching the freetext query.
+
+        By default the response is the array of results. With include_providers=true it is a BookSearchReport instead, {results, providers}, where providers has one entry per enabled provider with status answered, no_record, error or missed (no answer before the deadline), so a client can tell "nothing matched" apart from "a provider couldn't be reached".
+
+        When providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the BookSearchReport.
       parameters:
       - description: Search query
         in: query
         name: q
         required: true
         type: string
+      - description: Return {results, providers} instead of a bare array
+        in: query
+        name: include_providers
+        type: boolean
       produces:
       - application/json
       responses:
@@ -10649,6 +10680,17 @@ paths:
           description: Unauthorized
           schema:
             properties:
+              error:
+                type: string
+            type: object
+        "502":
+          description: Bad Gateway
+          schema:
+            properties:
+              code:
+                type: string
+              data:
+                $ref: '#/definitions/internal_api_handlers.BookSearchReport'
               error:
                 type: string
             type: object
@@ -10758,13 +10800,22 @@ paths:
       - lookup
   /lookup/series:
     get:
-      description: Queries enabled providers for series matching the search term.
+      description: |-
+        Queries enabled providers for series matching the search term.
+
+        By default the response is the array of results. With include_providers=true it is a SeriesSearchReport instead, {results, providers}, with one status per enabled provider, the same as title search.
+
+        When providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the SeriesSearchReport.
       parameters:
       - description: Search query
         in: query
         name: q
         required: true
         type: string
+      - description: Return {results, providers} instead of a bare array
+        in: query
+        name: include_providers
+        type: boolean
       produces:
       - application/json
       responses:
@@ -10785,6 +10836,17 @@ paths:
           description: Unauthorized
           schema:
             properties:
+              error:
+                type: string
+            type: object
+        "502":
+          description: Bad Gateway
+          schema:
+            properties:
+              code:
+                type: string
+              data:
+                $ref: '#/definitions/internal_api_handlers.SeriesSearchReport'
               error:
                 type: string
             type: object

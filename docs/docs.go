@@ -13762,7 +13762,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Queries all enabled providers for books matching the freetext query.",
+                "description": "Queries all enabled providers for books matching the freetext query.\n\nBy default the response is the array of results. With include_providers=true it is a BookSearchReport instead, {results, providers}, where providers has one entry per enabled provider with status answered, no_record, error or missed (no answer before the deadline), so a client can tell \"nothing matched\" apart from \"a provider couldn't be reached\".\n\nWhen providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the BookSearchReport.",
                 "produces": [
                     "application/json"
                 ],
@@ -13777,6 +13777,12 @@ const docTemplate = `{
                         "name": "q",
                         "in": "query",
                         "required": true
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Return {results, providers} instead of a bare array",
+                        "name": "include_providers",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -13805,6 +13811,23 @@ const docTemplate = `{
                         "schema": {
                             "type": "object",
                             "properties": {
+                                "error": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    },
+                    "502": {
+                        "description": "Bad Gateway",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "code": {
+                                    "type": "string"
+                                },
+                                "data": {
+                                    "$ref": "#/definitions/internal_api_handlers.BookSearchReport"
+                                },
                                 "error": {
                                     "type": "string"
                                 }
@@ -13973,7 +13996,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Queries enabled providers for series matching the search term.",
+                "description": "Queries enabled providers for series matching the search term.\n\nBy default the response is the array of results. With include_providers=true it is a SeriesSearchReport instead, {results, providers}, with one status per enabled provider, the same as title search.\n\nWhen providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the SeriesSearchReport.",
                 "produces": [
                     "application/json"
                 ],
@@ -13988,6 +14011,12 @@ const docTemplate = `{
                         "name": "q",
                         "in": "query",
                         "required": true
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Return {results, providers} instead of a bare array",
+                        "name": "include_providers",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -14016,6 +14045,23 @@ const docTemplate = `{
                         "schema": {
                             "type": "object",
                             "properties": {
+                                "error": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    },
+                    "502": {
+                        "description": "Bad Gateway",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "code": {
+                                    "type": "string"
+                                },
+                                "data": {
+                                    "$ref": "#/definitions/internal_api_handlers.SeriesSearchReport"
+                                },
                                 "error": {
                                     "type": "string"
                                 }
@@ -19453,6 +19499,23 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.BookSearchReport": {
+            "type": "object",
+            "properties": {
+                "providers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_providers.ProviderStatus"
+                    }
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_providers.BookResult"
+                    }
+                }
+            }
+        },
         "internal_api_handlers.EventView": {
             "type": "object",
             "properties": {
@@ -19696,6 +19759,23 @@ const docTemplate = `{
                 },
                 "next_fire_at": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.SeriesSearchReport": {
+            "type": "object",
+            "properties": {
+                "providers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_providers.ProviderStatus"
+                    }
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_providers.SeriesResult"
+                    }
                 }
             }
         },
