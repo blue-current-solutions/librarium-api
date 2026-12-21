@@ -336,7 +336,7 @@ func (w *ImportWorker) processItem(
 			if !inLibrary {
 				// First time this library is seeing the edition — add it
 				// and seed the user-interaction fields from the CSV row.
-				if addErr := w.libraryBooks.AddBookToLibrary(ctx, nil, job.LibraryID, bookID, &job.CreatedBy); addErr != nil {
+				if _, addErr := w.libraryBooks.AddBookToLibrary(ctx, nil, job.LibraryID, bookID, &job.CreatedBy); addErr != nil {
 					return models.ImportItemFailed, fmt.Sprintf("adding book to library: %v", addErr), nil, false
 				}
 				// The copy AddBookToLibrary made has no edition; this gives it
@@ -510,7 +510,7 @@ func (w *ImportWorker) processItem(
 		return models.ImportItemFailed, fmt.Sprintf("creating book: %v", err), nil, false
 	}
 
-	if err := w.libraryBooks.AddBookToLibrary(ctx, tx, job.LibraryID, bookID, &job.CreatedBy); err != nil {
+	if _, err := w.libraryBooks.AddBookToLibrary(ctx, tx, job.LibraryID, bookID, &job.CreatedBy); err != nil {
 		return models.ImportItemFailed, fmt.Sprintf("adding book to library: %v", err), nil, false
 	}
 

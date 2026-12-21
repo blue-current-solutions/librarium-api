@@ -192,6 +192,30 @@ type BookResponse struct {
 	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
+// CreateBookResponse is a BookResponse plus what the create did. A request
+// whose ISBN or identifier matched an existing edition is answered with that
+// edition's book (status 200 rather than 201) and these fields say so.
+type CreateBookResponse struct {
+	BookResponse
+	// MatchedExisting is true when the request matched an edition already in
+	// the database and added a copy of it instead of creating a book.
+	MatchedExisting bool `json:"matched_existing"`
+	// AlreadyInLibrary is true when this library held the matched book before
+	// the request. One more copy was still added.
+	AlreadyInLibrary bool `json:"already_in_library"`
+	// IgnoredFields names each supplied field the existing record does not
+	// hold, since a match writes nothing to the existing book or edition.
+	// Request JSON names; edition fields are "edition.<name>". Always an array.
+	IgnoredFields []string `json:"ignored_fields"`
+}
+
+// AddBookToLibraryResponse answers adding a book the library already holds.
+type AddBookToLibraryResponse struct {
+	BookID           uuid.UUID `json:"book_id"`
+	LibraryID        uuid.UUID `json:"library_id"`
+	AlreadyInLibrary bool      `json:"already_in_library"`
+}
+
 // PagedBooksResponse is the paginated response from book list endpoints.
 // When the literal query returns zero results, Suggestions carries up to
 // five trigram-similar titles so the client can surface a "did you mean"

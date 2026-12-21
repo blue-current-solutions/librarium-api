@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/fireball1725/librarium-api/internal/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -33,6 +35,8 @@ func NewLibraryBookRepo(db *pgxpool.Pool) *LibraryBookRepo {
 }
 
 // AddBookToLibrary records that a library holds a work, by creating a copy.
+// added is false when the library already held it. A book that does not exist
+// is ErrNotFound rather than a foreign-key error.
 //
 // Idempotent in the sense that matters: adding a book already in the library
 // does nothing rather than quietly giving you a second copy. Someone who
@@ -43,23 +47,27 @@ func NewLibraryBookRepo(db *pgxpool.Pool) *LibraryBookRepo {
 // The copy carries no edition, condition or location. That is the ordinary
 // case: adding a book is one action, and nobody meets the word "copy" until
 // they own two.
-func (r *LibraryBookRepo) AddBookToLibrary(ctx context.Context, tx pgx.Tx, libraryID, bookID uuid.UUID, addedBy *uuid.UUID) error {
+func (r *LibraryBookRepo) AddBookToLibrary(ctx context.Context, tx pgx.Tx, libraryID, bookID uuid.UUID, addedBy *uuid.UUID) (added bool, err error) {
 	const q = `
 		INSERT INTO copies (library_id, book_id, acquired_by)
 		SELECT $1, $2, $3
 		 WHERE NOT EXISTS (
 		     SELECT 1 FROM copies
 		      WHERE library_id = $1 AND book_id = $2 AND deleted_at IS NULL)`
-	var err error
+	var tag pgconn.CommandTag
 	if tx != nil {
-		_, err = tx.Exec(ctx, q, libraryID, bookID, addedBy)
+		tag, err = tx.Exec(ctx, q, libraryID, bookID, addedBy)
 	} else {
-		_, err = r.db.Exec(ctx, q, libraryID, bookID, addedBy)
+		tag, err = r.db.Exec(ctx, q, libraryID, bookID, addedBy)
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" && strings.Contains(pgErr.ConstraintName, "book_id") {
+		return false, ErrNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("adding book to library: %w", err)
+		return false, fmt.Errorf("adding book to library: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 // RemoveBookFromLibrary stops a library holding a work, by soft-deleting every

@@ -5,6 +5,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -78,7 +79,7 @@ func TestOneCopyPerAdd(t *testing.T) {
 	t.Run("new book with an edition", func(t *testing.T) {
 		tx := begin(t)
 		bookID, editionID := fixture(t, tx)
-		if err := libraryBooks.AddBookToLibrary(ctx, tx, libraryID, bookID, nil); err != nil {
+		if _, err := libraryBooks.AddBookToLibrary(ctx, tx, libraryID, bookID, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := libraryBooks.SetEditionCopyCount(ctx, tx, libraryID, editionID, 1, nil); err != nil {
@@ -113,8 +114,8 @@ func TestOneCopyPerAdd(t *testing.T) {
 			return
 		}
 
-		if err := libraryBooks.AddBookToLibrary(ctx, nil, libraryID, bookID, nil); err != nil {
-			t.Fatal(err)
+		if added, err := libraryBooks.AddBookToLibrary(ctx, nil, libraryID, bookID, nil); err != nil || !added {
+			t.Fatalf("first add: added %v, %v; want true", added, err)
 		}
 		if err := editions.IncrementCopyCount(ctx, libraryID, editionID); err != nil {
 			t.Fatal(err)
@@ -123,15 +124,23 @@ func TestOneCopyPerAdd(t *testing.T) {
 			t.Errorf("after one add: %d copies, %d with the edition; want 1 and 1", total, with)
 		}
 
-		// Adding it again on purpose is a second copy.
-		if err := libraryBooks.AddBookToLibrary(ctx, nil, libraryID, bookID, nil); err != nil {
-			t.Fatal(err)
+		// Adding it again on purpose is a second copy. The library already
+		// held the book, which is what the create response reports.
+		if added, err := libraryBooks.AddBookToLibrary(ctx, nil, libraryID, bookID, nil); err != nil || added {
+			t.Fatalf("second add: added %v, %v; want false", added, err)
 		}
 		if err := editions.IncrementCopyCount(ctx, libraryID, editionID); err != nil {
 			t.Fatal(err)
 		}
 		if total, with := count(); total != 2 || with != 2 {
 			t.Errorf("after adding again: %d copies, %d with the edition; want 2 and 2", total, with)
+		}
+	})
+
+	t.Run("unknown book is not found", func(t *testing.T) {
+		tx := begin(t)
+		if _, err := libraryBooks.AddBookToLibrary(ctx, tx, libraryID, uuid.New(), nil); !errors.Is(err, ErrNotFound) {
+			t.Errorf("got %v, want ErrNotFound", err)
 		}
 	})
 

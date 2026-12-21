@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/fireball1725/librarium-api/internal/repository"
@@ -51,6 +52,7 @@ func TestCreateBookFilesTheCopyAndResolvesNames(t *testing.T) {
 	}
 	author := "Addbooks Author " + run
 	existing := "Addbooks Existing " + run
+	stranger := "Addbooks Stranger " + run
 	var bookID uuid.UUID
 	t.Cleanup(func() {
 		for _, step := range []struct {
@@ -59,7 +61,7 @@ func TestCreateBookFilesTheCopyAndResolvesNames(t *testing.T) {
 		}{
 			{`DELETE FROM copies WHERE library_id = ANY($1)`, []any{[]uuid.UUID{lib, other}}},
 			{`DELETE FROM books WHERE id = $1`, []any{bookID}},
-			{`DELETE FROM contributors WHERE name = ANY($1)`, []any{[]string{author, existing}}},
+			{`DELETE FROM contributors WHERE name = ANY($1)`, []any{[]string{author, existing, stranger}}},
 			{`DELETE FROM copy_locations WHERE library_id = ANY($1)`, []any{[]uuid.UUID{lib, other}}},
 			{`DELETE FROM libraries WHERE id = ANY($1)`, []any{[]uuid.UUID{lib, other}}},
 			{`DELETE FROM users WHERE id = $1`, []any{user}},
@@ -97,11 +99,15 @@ func TestCreateBookFilesTheCopyAndResolvesNames(t *testing.T) {
 		Edition:           &EditionRequest{Format: "paperback", ISBN13: isbn, IsPrimary: true},
 		LocationID:        &shelf.ID,
 	}
-	book, err := svc.CreateBook(ctx, lib, user, req)
+	res, err := svc.CreateBook(ctx, lib, user, req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	book := res.Book
 	bookID = book.ID
+	if res.MatchedExisting || res.AlreadyInLibrary || res.IgnoredFields == nil || len(res.IgnoredFields) != 0 {
+		t.Errorf("new book: matched %v, already held %v, ignored %#v; want false, false, []", res.MatchedExisting, res.AlreadyInLibrary, res.IgnoredFields)
+	}
 
 	var filed int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM copies WHERE book_id = $1 AND library_id = $2 AND location_id = $3 AND deleted_at IS NULL`,
@@ -123,13 +129,59 @@ func TestCreateBookFilesTheCopyAndResolvesNames(t *testing.T) {
 		t.Errorf("contributors = %v (existing reused: %v), want the new author then the existing person, once each", names, reusedPre)
 	}
 
-	// The same ISBN again is a second copy of that edition, filed too.
-	if _, err := svc.CreateBook(ctx, lib, user, req); err != nil {
+	// The same ISBN again is a second copy of that edition, filed too, and
+	// says it found the book this library already holds. Nothing differs, so
+	// nothing is reported as ignored.
+	again, err := svc.CreateBook(ctx, lib, user, req)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if again.Book.ID != book.ID || !again.MatchedExisting || !again.AlreadyInLibrary || len(again.IgnoredFields) != 0 {
+		t.Errorf("rescan: book %v matched %v, already held %v, ignored %v; want %v, true, true, none",
+			again.Book.ID, again.MatchedExisting, again.AlreadyInLibrary, again.IgnoredFields, book.ID)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM copies WHERE book_id = $1 AND library_id = $2 AND location_id = $3 AND deleted_at IS NULL`,
 		book.ID, lib, shelf.ID).Scan(&filed); err != nil || filed != 2 {
 		t.Errorf("second copy: %d copies on the shelf (%v), want 2", filed, err)
+	}
+
+	// A different title and an author the book doesn't have are not written
+	// to the shared record, and are reported instead. The unknown author is
+	// not created either.
+	changed := req
+	changed.LocationID = nil
+	changed.Title = "Changed Title " + run
+	changed.NamedContributors = []NamedContributor{{Name: stranger}}
+	third, err := svc.CreateBook(ctx, lib, user, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Book.Title != book.Title || !third.MatchedExisting || !third.AlreadyInLibrary {
+		t.Errorf("changed title: %q matched %v already held %v; want the stored %q, true, true",
+			third.Book.Title, third.MatchedExisting, third.AlreadyInLibrary, book.Title)
+	}
+	if got := strings.Join(third.IgnoredFields, ","); got != "title,contributors" {
+		t.Errorf("changed title: ignored %q, want title,contributors", got)
+	}
+	var strangers int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM contributors WHERE name = $1`, stranger).Scan(&strangers); err != nil || strangers != 0 {
+		t.Errorf("unapplied contributor: %d rows (%v), want none created", strangers, err)
+	}
+
+	// A book no library holds any more is still the same printing: it is
+	// reattached, and the response says this library did not hold it.
+	if err := svc.RemoveBookFromLibrary(ctx, lib, book.ID); err != nil {
+		t.Fatal(err)
+	}
+	changed.Title = "Brand New Title " + run
+	changed.NamedContributors = nil
+	back, err := svc.CreateBook(ctx, lib, user, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.Book.ID != book.ID || !back.MatchedExisting || back.AlreadyInLibrary || strings.Join(back.IgnoredFields, ",") != "title" {
+		t.Errorf("detached: book %v matched %v already held %v ignored %v; want %v, true, false, [title]",
+			back.Book.ID, back.MatchedExisting, back.AlreadyInLibrary, back.IgnoredFields, book.ID)
 	}
 
 	// A place in another library is refused before anything is written.
