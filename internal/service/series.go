@@ -112,31 +112,9 @@ func (s *SeriesService) ListSeriesBooks(ctx context.Context, seriesID, callerID 
 	return s.series.ListBooks(ctx, seriesID, callerID)
 }
 
-// UpsertSeriesBook places a book at a given position within the series. If
-// arcID is non-nil it also assigns the book to that arc (or unassigns when
-// arcID points at a zero UUID — see handler decoding). With arcID nil, a book
-// that is new to the series or has moved, and has no arc yet, is filed into
-// the arc whose volume range covers its new position.
+// UpsertSeriesBook places a book and optionally overrides its arc assignment.
 func (s *SeriesService) UpsertSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, arcID *uuid.UUID) error {
-	placed, err := s.series.UpsertBook(ctx, seriesID, bookID, position)
-	if err != nil {
-		return err
-	}
-	if arcID == nil {
-		if placed {
-			if _, err := s.arcs.AssignUnsortedByRange(ctx, seriesID, &bookID, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	// Caller wants to set or clear the arc explicitly. A zero UUID means
-	// "clear"; otherwise it's the target arc.
-	var target *uuid.UUID
-	if *arcID != uuid.Nil {
-		target = arcID
-	}
-	return s.arcs.SetBookArc(ctx, seriesID, bookID, target)
+	return s.series.UpsertBook(ctx, seriesID, bookID, position, arcID)
 }
 
 func (s *SeriesService) RemoveSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID) error {
@@ -157,64 +135,18 @@ func (s *SeriesService) ListSeriesArcs(ctx context.Context, seriesID uuid.UUID) 
 	return s.arcs.List(ctx, seriesID)
 }
 
-// CreateSeriesArc creates an arc and, when it has both volume bounds, files
-// the series' unassigned books in that range into it.
 func (s *SeriesService) CreateSeriesArc(ctx context.Context, seriesID uuid.UUID, req SeriesArcRequest) (*models.SeriesArc, error) {
 	if req.Name == "" {
 		return nil, fmt.Errorf("name is required")
 	}
-	arc, err := s.arcs.Create(ctx, uuid.New(), seriesID, req.Name, req.Description, req.Position, req.VolStart, req.VolEnd)
-	if err != nil {
-		return nil, err
-	}
-	return s.assignArcRange(ctx, arc)
+	return s.arcs.Create(ctx, uuid.New(), seriesID, req.Name, req.Description, req.Position, req.VolStart, req.VolEnd)
 }
 
-// UpdateSeriesArc updates an arc. When its volume range changes, unassigned
-// books the new range covers are filed into it. Books already in the arc stay
-// there even if the new range no longer covers them: nothing records whether a
-// person or the range put them there, and a manual placement must survive.
 func (s *SeriesService) UpdateSeriesArc(ctx context.Context, arcID uuid.UUID, req SeriesArcRequest) (*models.SeriesArc, error) {
 	if req.Name == "" {
 		return nil, fmt.Errorf("name is required")
 	}
-	before, err := s.arcs.FindByID(ctx, arcID)
-	if err != nil {
-		return nil, err
-	}
-	arc, err := s.arcs.Update(ctx, arcID, req.Name, req.Description, req.Position, req.VolStart, req.VolEnd)
-	if err != nil {
-		return nil, err
-	}
-	// Renaming or reordering an arc leaves its books alone. Re-running the
-	// range then would pull back a book someone had just moved to "Unsorted".
-	if sameBound(before.VolStart, arc.VolStart) && sameBound(before.VolEnd, arc.VolEnd) {
-		return arc, nil
-	}
-	return s.assignArcRange(ctx, arc)
-}
-
-// assignArcRange files unassigned books into arc by its volume range and
-// returns the arc reloaded, so book_count includes them.
-func (s *SeriesService) assignArcRange(ctx context.Context, arc *models.SeriesArc) (*models.SeriesArc, error) {
-	if arc.VolStart == nil || arc.VolEnd == nil {
-		return arc, nil
-	}
-	n, err := s.arcs.AssignUnsortedByRange(ctx, arc.SeriesID, nil, &arc.ID)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return arc, nil
-	}
-	return s.arcs.FindByID(ctx, arc.ID)
-}
-
-func sameBound(a, b *float64) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	return s.arcs.Update(ctx, arcID, req.Name, req.Description, req.Position, req.VolStart, req.VolEnd)
 }
 
 func (s *SeriesService) DeleteSeriesArc(ctx context.Context, arcID uuid.UUID) error {
@@ -282,14 +214,8 @@ type SeriesMatchApply struct {
 func (s *SeriesService) ApplyMatches(ctx context.Context, seriesID uuid.UUID, matches []SeriesMatchApply) (int, error) {
 	n := 0
 	for _, m := range matches {
-		placed, err := s.series.UpsertBook(ctx, seriesID, m.BookID, m.Position)
-		if err != nil {
+		if err := s.UpsertSeriesBook(ctx, seriesID, m.BookID, m.Position, nil); err != nil {
 			return n, fmt.Errorf("applying match (book=%s, pos=%g): %w", m.BookID, m.Position, err)
-		}
-		if placed {
-			if _, err := s.arcs.AssignUnsortedByRange(ctx, seriesID, &m.BookID, nil); err != nil {
-				return n, fmt.Errorf("assigning arc for match (book=%s, pos=%g): %w", m.BookID, m.Position, err)
-			}
 		}
 		n++
 	}
@@ -407,7 +333,7 @@ func (s *SeriesService) BulkCreateSeries(ctx context.Context, libraryID, callerI
 		for _, b := range item.Books {
 			// A series created here has no arcs yet, so there is no range to
 			// file the book into.
-			if _, err := s.series.UpsertBook(ctx, ser.ID, b.BookID, b.Position); err != nil {
+			if err := s.UpsertSeriesBook(ctx, ser.ID, b.BookID, b.Position, nil); err != nil {
 				return out, fmt.Errorf("adding book %s to series %q: %w", b.BookID, item.Name, err)
 			}
 		}

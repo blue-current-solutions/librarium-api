@@ -106,63 +106,47 @@ func (r *SeriesArcRepo) Delete(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// SetBookArc assigns or unassigns a book within a series to/from an arc. Pass
-// arcID = nil to clear the assignment. Returns ErrNotFound when the (series,
-// book) pair is not in book_series.
-func (r *SeriesArcRepo) SetBookArc(ctx context.Context, seriesID, bookID uuid.UUID, arcID *uuid.UUID) error {
-	result, err := r.db.Exec(ctx,
-		`UPDATE book_series SET arc_id = $3 WHERE series_id = $1 AND book_id = $2`,
-		seriesID, bookID, arcID,
-	)
-	if err != nil {
-		return fmt.Errorf("setting book arc: %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+// uniqueArcSQL returns an arc only when exactly one bounded range covers the
+// membership's (stored) start position. An overlapping range is ambiguous.
+func uniqueArcSQL(seriesID, position string) string {
+	return `(SELECT (array_agg(a.id))[1] FROM series_arcs a
+		WHERE a.series_id = ` + seriesID + ` AND ` + position + ` BETWEEN a.vol_start AND a.vol_end
+		HAVING COUNT(*) = 1)`
 }
 
-// AssignUnsortedByRange files books that have no arc into the arc whose
-// vol_start..vol_end range covers their position. It is how an arc's bounds
-// become an assignment: without it, the series page draws missing volumes
-// inside the arc but leaves the owned volumes beside them under "Unsorted".
-//
-// Only rows with arc_id IS NULL are touched, so a book someone placed in an
-// arc by hand is never moved. A position covered by two or more arcs is left
-// alone rather than guessed at, and an arc missing either bound claims
-// nothing. Migration 000047 applies the same rule to existing data; keep the
-// two in step.
-//
-// bookID narrows the pass to one book and arcID to the books that would land
-// in one arc; nil means no narrowing. Returns how many rows were assigned.
-func (r *SeriesArcRepo) AssignUnsortedByRange(ctx context.Context, seriesID uuid.UUID, bookID, arcID *uuid.UUID) (int64, error) {
-	const q = `
-		UPDATE book_series bs
-		SET arc_id = m.arc_id
-		FROM (
-			SELECT u.book_id, (array_agg(a.id))[1] AS arc_id
-			FROM book_series u
-			JOIN series_arcs a
-			  ON a.series_id = u.series_id
-			 AND a.vol_start IS NOT NULL
-			 AND a.vol_end   IS NOT NULL
-			 AND u.position BETWEEN a.vol_start AND a.vol_end
-			WHERE u.series_id = $1
-			  AND u.arc_id IS NULL
-			  AND ($2::uuid IS NULL OR u.book_id = $2)
-			GROUP BY u.book_id
-			HAVING COUNT(*) = 1
-		) m
-		WHERE bs.series_id = $1
-		  AND bs.book_id = m.book_id
-		  AND bs.arc_id IS NULL
-		  AND ($3::uuid IS NULL OR m.arc_id = $3)`
-	result, err := r.db.Exec(ctx, q, seriesID, bookID, arcID)
-	if err != nil {
-		return 0, fmt.Errorf("assigning books to arcs by range: %w", err)
-	}
-	return result.RowsAffected(), nil
+// ApplyProposal adds the selected arcs, retaining existing same-name arcs and
+// their assignments. Assigning existing unsorted books is a separate opt-in:
+// we cannot tell whether a previously NULL arc_id was set deliberately.
+func (r *SeriesArcRepo) ApplyProposal(ctx context.Context, seriesID uuid.UUID, arcs []models.ProposedArc, assignBooks bool) error {
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		added := make([]uuid.UUID, 0, len(arcs))
+		for _, arc := range arcs {
+			id := uuid.New()
+			result, err := tx.Exec(ctx, `INSERT INTO series_arcs (id, series_id, name, position, vol_start, vol_end)
+				VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (series_id, name) DO NOTHING`,
+				id, seriesID, arc.Name, arc.Position, arc.VolStart, arc.VolEnd)
+			if err != nil {
+				return fmt.Errorf("inserting proposed series arc: %w", err)
+			}
+			if result.RowsAffected() != 0 {
+				added = append(added, id)
+			}
+		}
+		if !assignBooks || len(added) == 0 {
+			return nil
+		}
+		// Evaluate uniqueness against ALL arcs, including previous arcs and
+		// every accepted proposal, before filtering to newly added targets.
+		_, err := tx.Exec(ctx, `UPDATE book_series bs SET arc_id = candidate.arc_id
+			FROM (SELECT u.book_id, `+uniqueArcSQL("u.series_id", "u.position")+` AS arc_id
+			      FROM book_series u WHERE u.series_id = $1 AND u.arc_id IS NULL) candidate
+			WHERE bs.series_id = $1 AND bs.book_id = candidate.book_id
+			  AND bs.arc_id IS NULL AND candidate.arc_id = ANY($2)`, seriesID, added)
+		if err != nil {
+			return fmt.Errorf("assigning books to proposed series arcs: %w", err)
+		}
+		return nil
+	})
 }
 
 func scanSeriesArc(s scanner) (*models.SeriesArc, error) {
