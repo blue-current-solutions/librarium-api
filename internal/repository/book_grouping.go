@@ -94,12 +94,7 @@ func (r *BookRepo) ListGroupedBySeries(
 	if len(libraryIDs) == 0 {
 		return nil, 0, 0, nil
 	}
-	if opts.PerPage <= 0 || opts.PerPage > 200 {
-		opts.PerPage = 25
-	}
-	if opts.Page <= 0 {
-		opts.Page = 1
-	}
+	opts.Page, opts.PerPage = NormalizePaging(opts.Page, opts.PerPage)
 	offset := (opts.Page - 1) * opts.PerPage
 
 	f := r.buildBookFilter(libraryIDs, opts)

@@ -241,6 +241,9 @@ func parseListBooksOpts(r *http.Request) (repository.ListBooksOpts, string, erro
 	}
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+	// Resolve the defaults here so the response can echo the page and size the
+	// query really used. The repository applies the same rule again as a guard.
+	page, perPage = repository.NormalizePaging(page, perPage)
 	sort := r.URL.Query().Get("sort")
 	sortDir := r.URL.Query().Get("sort_dir")
 	letter := r.URL.Query().Get("letter")
@@ -355,7 +358,7 @@ func (h *BookHandler) ListBooks(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"items":    items,
 		"total":    total,
-		"page":     max(opts.Page, 1),
+		"page":     opts.Page,
 		"per_page": opts.PerPage,
 	}
 	// "Did you mean…" — when the literal query found nothing, run a
