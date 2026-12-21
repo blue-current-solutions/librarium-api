@@ -5,12 +5,47 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/fireball1725/librarium-api/internal/models"
 	"github.com/fireball1725/librarium-api/internal/repository"
 	"github.com/google/uuid"
 )
+
+// ErrNameRequired is returned for an empty or whitespace-only shelf or tag
+// name. Handlers map it to 400 rather than 500 because the caller can fix it.
+var ErrNameRequired = errors.New("name is required")
+
+// ErrNameTooLong and ErrColorTooLong exist because tags.name and tags.color are
+// VARCHAR(64) and VARCHAR(16): an oversize value would otherwise reach Postgres
+// and come back as a 22001 the handler cannot tell from a real failure.
+var (
+	ErrNameTooLong  = errors.New("name must be 64 characters or fewer")
+	ErrColorTooLong = errors.New("color must be 16 characters or fewer")
+)
+
+const (
+	maxTagNameLen  = 64
+	maxTagColorLen = 16
+)
+
+// cleanTag trims and validates the fields a tag write shares.
+func cleanTag(name, color string) (string, string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", "", ErrNameRequired
+	}
+	if utf8.RuneCountInString(name) > maxTagNameLen {
+		return "", "", ErrNameTooLong
+	}
+	if utf8.RuneCountInString(color) > maxTagColorLen {
+		return "", "", ErrColorTooLong
+	}
+	return name, color, nil
+}
 
 type ShelfService struct {
 	shelves *repository.ShelfRepo
@@ -28,8 +63,9 @@ func (s *ShelfService) ListShelves(ctx context.Context, libraryID uuid.UUID, sea
 }
 
 func (s *ShelfService) CreateShelf(ctx context.Context, libraryID, callerID uuid.UUID, name, description, color, icon string, displayOrder int, tagIDs []uuid.UUID) (*models.Shelf, error) {
+	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, fmt.Errorf("name is required")
+		return nil, ErrNameRequired
 	}
 	shelf, err := s.shelves.Create(ctx, uuid.New(), libraryID, name, description, color, icon, displayOrder, callerID)
 	if err != nil {
@@ -48,8 +84,9 @@ func (s *ShelfService) CreateShelf(ctx context.Context, libraryID, callerID uuid
 }
 
 func (s *ShelfService) UpdateShelf(ctx context.Context, id uuid.UUID, name, description, color, icon string, displayOrder int, tagIDs []uuid.UUID) (*models.Shelf, error) {
+	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, fmt.Errorf("name is required")
+		return nil, ErrNameRequired
 	}
 	shelf, err := s.shelves.Update(ctx, id, name, description, color, icon, displayOrder)
 	if err != nil {
@@ -94,15 +131,17 @@ func (s *ShelfService) ListTags(ctx context.Context, libraryID uuid.UUID) ([]*mo
 }
 
 func (s *ShelfService) CreateTag(ctx context.Context, libraryID, callerID uuid.UUID, name, color string) (*models.Tag, error) {
-	if name == "" {
-		return nil, fmt.Errorf("name is required")
+	name, color, err := cleanTag(name, color)
+	if err != nil {
+		return nil, err
 	}
 	return s.tags.Create(ctx, uuid.New(), libraryID, name, color, callerID)
 }
 
 func (s *ShelfService) UpdateTag(ctx context.Context, id uuid.UUID, name, color string) (*models.Tag, error) {
-	if name == "" {
-		return nil, fmt.Errorf("name is required")
+	name, color, err := cleanTag(name, color)
+	if err != nil {
+		return nil, err
 	}
 	return s.tags.Update(ctx, id, name, color)
 }
