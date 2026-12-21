@@ -550,32 +550,11 @@ func (h *AIMetadataHandler) applySeriesArcs(r *http.Request, prop *models.AIMeta
 			return err
 		}
 		if assignBooks && arc.VolStart != nil && arc.VolEnd != nil {
-			if err := h.assignBooksInRange(r, prop.TargetID, created.ID, *arc.VolStart, *arc.VolEnd); err != nil {
+			// Same rule the series service applies when an arc is created by
+			// hand: unassigned books only, and never a position two arcs share.
+			if _, err := h.arcs.AssignUnsortedByRange(r.Context(), prop.TargetID, nil, &created.ID); err != nil {
 				return err
 			}
-		}
-	}
-	return nil
-}
-
-// assignBooksInRange links every book in the series whose volume position is
-// within [start, end] to the given arc, only when the book is currently
-// unassigned. Won't override a manual assignment the user has already made.
-func (h *AIMetadataHandler) assignBooksInRange(r *http.Request, seriesID, arcID uuid.UUID, start, end int) error {
-	entries, err := h.series.ListBooks(r.Context(), seriesID, uuid.Nil)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.ArcID != nil {
-			continue // don't override
-		}
-		pos := int(e.Position)
-		if pos < start || pos > end {
-			continue
-		}
-		if err := h.arcs.SetBookArc(r.Context(), seriesID, e.BookID, &arcID); err != nil {
-			return err
 		}
 	}
 	return nil

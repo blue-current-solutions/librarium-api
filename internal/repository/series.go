@@ -762,17 +762,29 @@ func (r *SeriesRepo) ListOrphanBooks(ctx context.Context, libraryID uuid.UUID, m
 	return out, rows.Err()
 }
 
-func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64) error {
-	_, err := r.db.Exec(ctx, `
+// UpsertBook places a book at a position in a series. placed reports whether
+// the row is new or its position changed, which is when the caller should
+// re-derive the book's arc from the arcs' volume ranges. A save that writes the
+// same position back (the book edit form re-sends every series row) reports
+// false, so a book someone deliberately moved to "Unsorted" stays there.
+func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64) (placed bool, err error) {
+	// prev reads the row as it was before this statement, so comparing it to
+	// the row RETURNING sees tells an insert or a move from a no-op rewrite.
+	// A missing prev row compares as NULL, which IS DISTINCT FROM anything.
+	err = r.db.QueryRow(ctx, `
+		WITH prev AS (
+			SELECT position FROM book_series WHERE book_id = $1 AND series_id = $2
+		)
 		INSERT INTO book_series (book_id, series_id, position)
 		VALUES ($1, $2, $3)
-		ON CONFLICT (book_id, series_id) DO UPDATE SET position = EXCLUDED.position`,
+		ON CONFLICT (book_id, series_id) DO UPDATE SET position = EXCLUDED.position
+		RETURNING (SELECT p.position FROM prev p) IS DISTINCT FROM book_series.position`,
 		bookID, seriesID, position,
-	)
+	).Scan(&placed)
 	if err != nil {
-		return fmt.Errorf("upserting series book: %w", err)
+		return false, fmt.Errorf("upserting series book: %w", err)
 	}
-	return nil
+	return placed, nil
 }
 
 func (r *SeriesRepo) GetSeriesForBook(ctx context.Context, libraryID, bookID uuid.UUID) ([]*models.BookSeriesRef, error) {

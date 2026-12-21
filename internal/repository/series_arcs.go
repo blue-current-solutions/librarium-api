@@ -123,6 +123,48 @@ func (r *SeriesArcRepo) SetBookArc(ctx context.Context, seriesID, bookID uuid.UU
 	return nil
 }
 
+// AssignUnsortedByRange files books that have no arc into the arc whose
+// vol_start..vol_end range covers their position. It is how an arc's bounds
+// become an assignment: without it, the series page draws missing volumes
+// inside the arc but leaves the owned volumes beside them under "Unsorted".
+//
+// Only rows with arc_id IS NULL are touched, so a book someone placed in an
+// arc by hand is never moved. A position covered by two or more arcs is left
+// alone rather than guessed at, and an arc missing either bound claims
+// nothing. Migration 000047 applies the same rule to existing data; keep the
+// two in step.
+//
+// bookID narrows the pass to one book and arcID to the books that would land
+// in one arc; nil means no narrowing. Returns how many rows were assigned.
+func (r *SeriesArcRepo) AssignUnsortedByRange(ctx context.Context, seriesID uuid.UUID, bookID, arcID *uuid.UUID) (int64, error) {
+	const q = `
+		UPDATE book_series bs
+		SET arc_id = m.arc_id
+		FROM (
+			SELECT u.book_id, (array_agg(a.id))[1] AS arc_id
+			FROM book_series u
+			JOIN series_arcs a
+			  ON a.series_id = u.series_id
+			 AND a.vol_start IS NOT NULL
+			 AND a.vol_end   IS NOT NULL
+			 AND u.position BETWEEN a.vol_start AND a.vol_end
+			WHERE u.series_id = $1
+			  AND u.arc_id IS NULL
+			  AND ($2::uuid IS NULL OR u.book_id = $2)
+			GROUP BY u.book_id
+			HAVING COUNT(*) = 1
+		) m
+		WHERE bs.series_id = $1
+		  AND bs.book_id = m.book_id
+		  AND bs.arc_id IS NULL
+		  AND ($3::uuid IS NULL OR m.arc_id = $3)`
+	result, err := r.db.Exec(ctx, q, seriesID, bookID, arcID)
+	if err != nil {
+		return 0, fmt.Errorf("assigning books to arcs by range: %w", err)
+	}
+	return result.RowsAffected(), nil
+}
+
 func scanSeriesArc(s scanner) (*models.SeriesArc, error) {
 	var (
 		pgID       pgtype.UUID
