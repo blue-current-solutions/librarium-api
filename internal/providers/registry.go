@@ -205,7 +205,7 @@ func lookupBarcode(ctx context.Context, kind, code string, lookups []barcodeLook
 		}(i, l)
 	}
 
-	// Same shape as SearchBooks: once one provider has answered, the rest get
+	// Like SearchBooks, once one provider answers without error, the rest get
 	// isbnDeadline and then we return what we have.
 	//
 	// Without this the lookup took as long as the slowest provider, so a
@@ -240,7 +240,7 @@ func lookupBarcode(ctx context.Context, kind, code string, lookups []barcodeLook
 				out = append(out, res.book)
 			}
 			remaining--
-			if deadlineC == nil && !unhurried {
+			if deadlineC == nil && !unhurried && res.status != StatusError {
 				deadline := time.NewTimer(isbnDeadline)
 				defer deadline.Stop()
 				deadlineC = deadline.C
@@ -265,7 +265,7 @@ func lookupBarcode(ctx context.Context, kind, code string, lookups []barcodeLook
 var lookupOverallDeadline = 10 * time.Second
 
 // isbnDeadline is how long LookupISBN waits for lagging providers once at
-// least one has answered.
+// least one has answered without error.
 //
 // Tighter than searchDeadline because the two are not the same act. A search
 // produces a list to browse, and a wider net is worth a wait. An ISBN lookup
@@ -312,7 +312,7 @@ func (r *Registry) BookSearchProviders() []BookSearchProvider {
 }
 
 // searchDeadline is how long SearchBooks waits for lagging providers once at
-// least one provider has already returned results.  A slow provider (e.g. Open
+// least one provider has answered without error. A slow provider (e.g. Open
 // Library search timing out at 15 s) will not hold up results from fast ones.
 // var, not const, so tests can shrink it rather than sleeping several real
 // seconds per case.
@@ -401,12 +401,9 @@ func searchAll[T any](ctx context.Context, kind, query string, calls []searchCal
 		}(i, c)
 	}
 
-	// deadlineC stays nil (blocks forever in the select below) until the
-	// first result arrives, matching searchDeadline's doc comment: lagging
-	// providers get searchDeadline *after* a fast one has already
-	// responded, not a flat searchDeadline from the start of the search.
-	// Before any result exists there's no fast provider to protect, so only
-	// searchOverallDeadline bounds the wait for the first one.
+	// Only a successful reply (even an empty one) starts the grace period.
+	// An immediate failure must not cut off a provider that could still
+	// answer within the overall deadline.
 	var deadlineC, overallC <-chan time.Time
 	if !isUnhurried(ctx) {
 		overall := time.NewTimer(searchOverallDeadline)
@@ -423,7 +420,7 @@ func searchAll[T any](ctx context.Context, kind, query string, calls []searchCal
 			statuses[res.i].Millis = res.millis
 			out = append(out, res.items...)
 			remaining--
-			if deadlineC == nil {
+			if deadlineC == nil && res.status != StatusError {
 				deadline := time.NewTimer(searchDeadline)
 				defer deadline.Stop()
 				deadlineC = deadline.C

@@ -352,7 +352,7 @@ type SeriesSearchReport struct {
 // @Description
 // @Description By default the response is the array of results. With include_providers=true it is a BookSearchReport instead, {results, providers}, where providers has one entry per enabled provider with status answered, no_record, error or missed (no answer before the deadline), so a client can tell "nothing matched" apart from "a provider couldn't be reached".
 // @Description
-// @Description When providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the BookSearchReport.
+// @Description If no queried provider could be reached, clients that opt in get 502 with code providers_unavailable and a BookSearchReport in data. Without opt-in, the response remains 200 with an empty array in data.
 // @Tags        lookup
 // @Produce     json
 // @Security    BearerAuth
@@ -399,7 +399,7 @@ func (h *ProviderHandler) SearchBooks(w http.ResponseWriter, r *http.Request) {
 // @Description
 // @Description By default the response is the array of results. With include_providers=true it is a SeriesSearchReport instead, {results, providers}, with one status per enabled provider, the same as title search.
 // @Description
-// @Description When providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the SeriesSearchReport.
+// @Description If no queried provider could be reached, clients that opt in get 502 with code providers_unavailable and a SeriesSearchReport in data. Without opt-in, the response remains 200 with an empty array in data.
 // @Tags        lookup
 // @Produce     json
 // @Security    BearerAuth
@@ -431,12 +431,13 @@ func (h *ProviderHandler) SearchSeries(w http.ResponseWriter, r *http.Request) {
 
 // writeSearch answers a title or series search.
 //
-// The bare array stays the default because web, iOS and MCP all read it;
-// include_providers=true opts in to the report. A search where every provider
-// failed is a 502 either way: answering it with an empty 200 is what made an
-// outage look like "nothing found", and a client that only knows the array
-// still shows the error message.
+// Only clients that opt in get the report and the structured outage response.
+// Legacy clients expect the array, including an empty one on complete outage.
 func writeSearch[T any](w http.ResponseWriter, r *http.Request, results []T, statuses []providers.ProviderStatus, report func([]providers.ProviderStatus) any) {
+	if include, _ := strconv.ParseBool(r.URL.Query().Get("include_providers")); !include {
+		respond.JSON(w, http.StatusOK, results)
+		return
+	}
 	if statuses == nil {
 		statuses = []providers.ProviderStatus{}
 	}
@@ -445,15 +446,11 @@ func writeSearch[T any](w http.ResponseWriter, r *http.Request, results []T, sta
 			unreachableMessage(statuses), report(statuses))
 		return
 	}
-	if include, _ := strconv.ParseBool(r.URL.Query().Get("include_providers")); include {
-		respond.JSON(w, http.StatusOK, report(statuses))
-		return
-	}
-	respond.JSON(w, http.StatusOK, results)
+	respond.JSON(w, http.StatusOK, report(statuses))
 }
 
 // unreachableMessage names the providers a search couldn't reach, in words a
-// person can read, because the iOS client shows an error body as it is.
+// person can read if a client displays the error body as-is.
 func unreachableMessage(statuses []providers.ProviderStatus) string {
 	names := make([]string, 0, len(statuses))
 	for _, st := range statuses {

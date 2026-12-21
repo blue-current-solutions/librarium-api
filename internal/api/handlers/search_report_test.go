@@ -4,13 +4,16 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/fireball1725/librarium-api/internal/providers"
+	"github.com/fireball1725/librarium-api/internal/service"
 )
 
 type searchEnvelope struct {
@@ -72,24 +75,61 @@ func TestWriteSearch_NoProvidersIsAnEmptyReport(t *testing.T) {
 	}
 }
 
-// Reported against 26.11.0: with the API offline, series search answered
-// 200 [] and the client said nothing matched.
-func TestWriteSearch_EveryProviderDownIs502(t *testing.T) {
-	statuses := []providers.ProviderStatus{
-		{Name: "mangadex", DisplayName: "MangaDex", Status: providers.StatusError},
-		{Name: "hardcover", DisplayName: "Hardcover", Status: providers.StatusMissed},
-	}
-	for _, url := range []string{"/lookup/series?q=naruto", "/lookup/series?q=naruto&include_providers=true"} {
-		code, env := runWriteSearch(t, url, []providers.SeriesResult{}, statuses)
-		if code != http.StatusBadGateway || env.Code != "providers_unavailable" {
-			t.Fatalf("%s: code %d, error code %q, want 502 providers_unavailable", url, code, env.Code)
-		}
-		if !strings.Contains(env.Error, "MangaDex or Hardcover") {
-			t.Errorf("%s: message %q should name the providers", url, env.Error)
-		}
-		var report SeriesSearchReport
-		if err := json.Unmarshal(env.Data, &report); err != nil || len(report.Providers) != 2 {
-			t.Errorf("%s: data %s should hold the report", url, env.Data)
+type offlineSearchProvider struct{}
+
+func (offlineSearchProvider) Configure(map[string]string) {}
+func (offlineSearchProvider) Enabled() bool               { return true }
+func (offlineSearchProvider) Info() providers.ProviderInfo {
+	return providers.ProviderInfo{Name: "offline", DisplayName: "Offline Provider"}
+}
+func (offlineSearchProvider) SearchBooks(context.Context, string) ([]*providers.BookResult, error) {
+	return nil, errors.New("network down")
+}
+func (offlineSearchProvider) SearchSeries(context.Context, string) ([]providers.SeriesResult, error) {
+	return nil, errors.New("network down")
+}
+
+func TestProviderSearch_OutageIsStructuredOnlyForOptIn(t *testing.T) {
+	registry := providers.NewRegistry()
+	registry.Register(offlineSearchProvider{})
+	h := NewProviderHandler(service.NewProviderService(registry, nil))
+	for path, handler := range map[string]http.HandlerFunc{
+		"/lookup/books":  h.SearchBooks,
+		"/lookup/series": h.SearchSeries,
+	} {
+		for _, tc := range []struct {
+			query string
+			optIn bool
+		}{
+			{"?q=x", false},
+			{"?q=x&include_providers=false", false},
+			{"?q=x&include_providers=invalid", false},
+			{"?q=x&include_providers=true", true},
+		} {
+			t.Run(path+tc.query, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path+tc.query, nil))
+				var env searchEnvelope
+				if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+					t.Fatal(err)
+				}
+				if !tc.optIn {
+					if w.Code != http.StatusOK || string(env.Data) != "[]" || env.Code != "" || env.Error != "" {
+						t.Fatalf("got %d %s; want legacy 200 with empty data array", w.Code, w.Body)
+					}
+					return
+				}
+				if w.Code != http.StatusBadGateway || env.Code != "providers_unavailable" || !strings.Contains(env.Error, "Offline Provider") {
+					t.Fatalf("got %d %s; want 502 providers_unavailable naming the provider", w.Code, w.Body)
+				}
+				var report struct {
+					Results   json.RawMessage            `json:"results"`
+					Providers []providers.ProviderStatus `json:"providers"`
+				}
+				if err := json.Unmarshal(env.Data, &report); err != nil || string(report.Results) != "[]" || len(report.Providers) != 1 || report.Providers[0].Status != providers.StatusError {
+					t.Fatalf("got %s; want empty results and one error status", env.Data)
+				}
+			})
 		}
 	}
 }

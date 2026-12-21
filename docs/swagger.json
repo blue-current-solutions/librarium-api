@@ -13756,7 +13756,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Queries all enabled providers for books matching the freetext query.\n\nBy default the response is the array of results. With include_providers=true it is a BookSearchReport instead, {results, providers}, where providers has one entry per enabled provider with status answered, no_record, error or missed (no answer before the deadline), so a client can tell \"nothing matched\" apart from \"a provider couldn't be reached\".\n\nWhen providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the BookSearchReport.",
+                "description": "Queries all enabled providers for books matching the freetext query.\n\nBy default the response is the array of results. With include_providers=true it is a BookSearchReport instead, {results, providers}, where providers has one entry per enabled provider with status answered, no_record, error or missed (no answer before the deadline), so a client can tell \"nothing matched\" apart from \"a provider couldn't be reached\".\n\nIf no queried provider could be reached, clients that opt in get 502 with code providers_unavailable and a BookSearchReport in data. Without opt-in, the response remains 200 with an empty array in data.",
                 "produces": [
                     "application/json"
                 ],
@@ -13990,7 +13990,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Queries enabled providers for series matching the search term.\n\nBy default the response is the array of results. With include_providers=true it is a SeriesSearchReport instead, {results, providers}, with one status per enabled provider, the same as title search.\n\nWhen providers were asked and none of them could be reached, the response is 502 with code providers_unavailable, whatever include_providers says, and data holds the SeriesSearchReport.",
+                "description": "Queries enabled providers for series matching the search term.\n\nBy default the response is the array of results. With include_providers=true it is a SeriesSearchReport instead, {results, providers}, with one status per enabled provider, the same as title search.\n\nIf no queried provider could be reached, clients that opt in get 502 with code providers_unavailable and a SeriesSearchReport in data. Without opt-in, the response remains 200 with an empty array in data.",
                 "produces": [
                     "application/json"
                 ],

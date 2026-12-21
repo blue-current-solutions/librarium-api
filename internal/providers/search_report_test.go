@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -46,6 +47,19 @@ func (p *scriptedSearchProvider) SearchSeries(ctx context.Context, _ string) ([]
 		return nil, err
 	}
 	return []SeriesResult{{Provider: p.name, Name: p.name}}, nil
+}
+
+type scriptedBarcodeProvider struct{ *scriptedSearchProvider }
+
+func (p scriptedBarcodeProvider) LookupByISBN(ctx context.Context, _ string) (*BookResult, error) {
+	if err := p.wait(ctx); err != nil || p.empty {
+		return nil, err
+	}
+	return &BookResult{Provider: p.name, Title: p.name}, nil
+}
+
+func (p scriptedBarcodeProvider) LookupByUPC(ctx context.Context, code string) (*BookResult, error) {
+	return p.LookupByISBN(ctx, code)
 }
 
 func withSearchOverallDeadline(t *testing.T, d time.Duration) {
@@ -110,6 +124,55 @@ func TestSearchReports_EveryProviderDownIsNoneReached(t *testing.T) {
 	_, statuses = r.SearchSeriesReport(context.Background(), "naruto")
 	if !NoneReached(statuses) {
 		t.Fatalf("series statuses %+v: want NoneReached", statuses)
+	}
+}
+
+func TestProviderReports_FastErrorDoesNotStartGracePeriod(t *testing.T) {
+	type report func(*Registry, context.Context) (int, []ProviderStatus)
+	for name, run := range map[string]report{
+		"book": func(r *Registry, ctx context.Context) (int, []ProviderStatus) {
+			results, statuses := r.SearchBooksReport(ctx, "dune")
+			return len(results), statuses
+		},
+		"series": func(r *Registry, ctx context.Context) (int, []ProviderStatus) {
+			results, statuses := r.SearchSeriesReport(ctx, "naruto")
+			return len(results), statuses
+		},
+		"isbn": func(r *Registry, ctx context.Context) (int, []ProviderStatus) {
+			results, statuses := r.LookupISBNReport(ctx, "9780441172719")
+			return len(results), statuses
+		},
+		"upc": func(r *Registry, ctx context.Context) (int, []ProviderStatus) {
+			results, statuses := r.LookupUPCReport(ctx, "036000291452")
+			return len(results), statuses
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				status string
+				empty  bool
+				count  int
+			}{
+				{status: StatusAnswered, count: 1},
+				{status: StatusNoRecord, empty: true},
+			} {
+				t.Run(tc.status, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						r := NewRegistry()
+						r.Register(scriptedBarcodeProvider{&scriptedSearchProvider{name: "down", err: errors.New("offline")}})
+						// Slower than either grace period, but inside both overall deadlines.
+						r.Register(scriptedBarcodeProvider{&scriptedSearchProvider{name: "healthy", delay: 7 * time.Second, empty: tc.empty}})
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+						count, statuses := run(r, ctx)
+						got := statusByName(statuses)
+						if count != tc.count || got["down"].Status != StatusError || got["healthy"].Status != tc.status || NoneReached(statuses) {
+							t.Fatalf("got %d results and %+v; want %d results, an error and %s", count, statuses, tc.count, tc.status)
+						}
+					})
+				})
+			}
+		})
 	}
 }
 
