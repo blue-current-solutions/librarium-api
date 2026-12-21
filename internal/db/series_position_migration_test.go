@@ -6,6 +6,7 @@ package db
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -60,7 +61,7 @@ func TestSeriesPositionEndUpgradeAndRollback(t *testing.T) {
 				if position != row.position || (a == nil) != (row.arc == nil) || a != nil && *a != *row.arc {
 					t.Fatalf("membership %s changed: position=%g arc=%v", row.book, position, a)
 				}
-				if version == 47 {
+				if version == 48 {
 					var end *float64
 					if err := conn.QueryRow(ctx, `SELECT position_end FROM book_series WHERE book_id=$1 AND series_id=$2`, row.book, series).Scan(&end); err != nil {
 						t.Fatal(err)
@@ -74,10 +75,10 @@ func TestSeriesPositionEndUpgradeAndRollback(t *testing.T) {
 		if err := Migrate(dsn); err != nil {
 			t.Fatal(err)
 		}
-		checkRows(47, nil)
+		checkRows(48, nil) // Direct upgrade from schema 46.
 		exec(`UPDATE book_series SET position_end=3.5 WHERE book_id=$1`, unsorted)
 		wantEnd := 3.5
-		checkRows(47, &wantEnd)
+		checkRows(48, &wantEnd)
 		for _, end := range []string{"1.51", "1.4", "NaN"} {
 			_, err := conn.Exec(ctx, `UPDATE book_series SET position_end=($2::text)::numeric WHERE book_id=$1`, unsorted, end)
 			var pgErr *pgconn.PgError
@@ -85,8 +86,19 @@ func TestSeriesPositionEndUpgradeAndRollback(t *testing.T) {
 				t.Fatalf("position_end %s: want check violation, got %v", end, err)
 			}
 		}
-		migrateTo(t, dsn, 46)
-		checkRows(46, nil)
+		down, err := migrationsFS.ReadFile("migrations/000048_series_position_end.down.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Use the same single SQL batch as golang-migrate, without setting
+		// its dirty marker: the SQL must refuse and leave the span intact.
+		if _, err := conn.Exec(ctx, string(down)); err == nil || !strings.Contains(err.Error(), "Cannot downgrade with stored series spans") {
+			t.Fatalf("want downgrade guard, got %v", err)
+		}
+		checkRows(48, &wantEnd)
+		exec(`UPDATE book_series SET position_end=NULL WHERE book_id=$1`, unsorted)
+		migrateTo(t, dsn, 47)
+		checkRows(47, nil)
 		var exists bool
 		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='book_series' AND column_name='position_end')`).Scan(&exists); err != nil || exists {
 			t.Fatalf("rollback left position_end present=%t, err=%v", exists, err)
@@ -94,6 +106,8 @@ func TestSeriesPositionEndUpgradeAndRollback(t *testing.T) {
 		if err := Migrate(dsn); err != nil {
 			t.Fatal(err)
 		}
-		checkRows(47, nil)
+		checkRows(48, nil) // Upgrade from the #7 schema with existing rows.
+		migrateTo(t, dsn, 46)
+		checkRows(46, nil)
 	})
 }
