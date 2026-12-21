@@ -497,6 +497,28 @@ type ConditionGroup struct {
 	Conditions []FilterCondition `json:"conditions"`
 }
 
+// Book list paging. The handler applies these before it echoes page and
+// per_page, and the repository applies them again so a caller that skips the
+// handler (a worker, a test) still gets a bounded query.
+const (
+	DefaultBooksPerPage = 25
+	MaxBooksPerPage     = 200
+)
+
+// NormalizePaging returns the page and page size a list query will actually
+// use: page 1 when unset, DefaultBooksPerPage when unset, and
+// DefaultBooksPerPage again when the request is over MaxBooksPerPage. One
+// function so the response echoes exactly what the SQL ran with.
+func NormalizePaging(page, perPage int) (int, int) {
+	if perPage <= 0 || perPage > MaxBooksPerPage {
+		perPage = DefaultBooksPerPage
+	}
+	if page <= 0 {
+		page = 1
+	}
+	return page, perPage
+}
+
 type ListBooksOpts struct {
 	Query      string
 	Page       int
@@ -1014,12 +1036,7 @@ func (r *BookRepo) List(ctx context.Context, libraryID uuid.UUID, opts ListBooks
 }
 
 func (r *BookRepo) listScoped(ctx context.Context, libraryIDs []uuid.UUID, opts ListBooksOpts) ([]*models.Book, int, error) {
-	if opts.PerPage <= 0 || opts.PerPage > 200 {
-		opts.PerPage = 25
-	}
-	if opts.Page <= 0 {
-		opts.Page = 1
-	}
+	opts.Page, opts.PerPage = NormalizePaging(opts.Page, opts.PerPage)
 	offset := (opts.Page - 1) * opts.PerPage
 
 	f := r.buildBookFilter(libraryIDs, opts)

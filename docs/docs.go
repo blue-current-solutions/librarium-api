@@ -10789,7 +10789,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Writes accepted fields / arcs onto the target series. Body lets the user partially accept (` + "`" + `fields` + "`" + ` / ` + "`" + `arc_indices` + "`" + `); empty body accepts everything. Arc proposals are destructive — accepting deletes every existing arc on the series and replaces it with the proposed arcs (book→arc assignments are cleared via ON DELETE SET NULL and re-derived from each new arc's volume range, unless ` + "`" + `assign_books=false` + "`" + `).",
+                "description": "Writes accepted fields / arcs onto the target series. Body lets the user partially accept (` + "`" + `fields` + "`" + ` / ` + "`" + `arc_indices` + "`" + `); empty body accepts everything. Arc proposals add new arcs without replacing existing arcs or assignments. Set ` + "`" + `assign_books=true` + "`" + ` to file existing Unsorted books, including previously cleared books, where exactly one arc covers the position and that arc was just added.",
                 "consumes": [
                     "application/json"
                 ],
@@ -12012,7 +12012,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Sets the position of a book within a series (insert or update). When ` + "`" + `arc_id` + "`" + ` is present in the body the book is also assigned to that arc; pass an empty string to clear an existing arc assignment without changing it implicitly. ` + "`" + `position_end` + "`" + ` is the last volume the book covers, for an omnibus: a number sets it, null clears it, and leaving it out keeps what was stored. It must not be less than ` + "`" + `position` + "`" + `; equal to it means no span.",
+                "description": "Sets the position of a book within a series. An omitted ` + "`" + `arc_id` + "`" + ` preserves existing assignments and infers an arc only for a new membership where exactly one bounded range covers its start. Pass a UUID to assign or an empty string to clear. For ` + "`" + `position_end` + "`" + `, a number sets the end, null clears it, and omission keeps it unless the start moves to or past it. Start and end are rounded to one decimal before comparison; equal means no span.",
                 "consumes": [
                     "application/json"
                 ],
@@ -13442,6 +13442,17 @@ const docTemplate = `{
                                 }
                             }
                         }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "error": {
+                                    "type": "string"
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -13528,6 +13539,17 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "error": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "type": "object",
                             "properties": {
@@ -19793,7 +19815,7 @@ const docTemplate = `{
                     }
                 },
                 "assign_books": {
-                    "description": "AssignBooks: when accepting arcs, also assign existing series books\nwhose position falls within each arc's vol_start / vol_end range.\nDefaults to true when omitted (server-side via *bool).",
+                    "description": "Opt in to filing existing Unsorted books (including previously cleared\nones) into a newly accepted arc, if exactly one arc covers the position.",
                     "type": "boolean"
                 },
                 "fields": {

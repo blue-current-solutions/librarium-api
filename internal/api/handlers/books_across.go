@@ -169,7 +169,7 @@ func (h *BookHandler) ListMyBooks(w http.ResponseWriter, r *http.Request) {
 		// Not an error. A new user, or one whose only membership was revoked,
 		// has an empty shelf and the client renders its own empty state.
 		respond.JSON(w, http.StatusOK, map[string]any{
-			"items": []any{}, "total": 0, "page": 1, "per_page": opts.PerPage,
+			"items": []any{}, "total": 0, "page": opts.Page, "per_page": opts.PerPage,
 		})
 		return
 	}
@@ -191,7 +191,7 @@ func (h *BookHandler) ListMyBooks(w http.ResponseWriter, r *http.Request) {
 	respond.JSON(w, http.StatusOK, map[string]any{
 		"items":    items,
 		"total":    total,
-		"page":     max(opts.Page, 1),
+		"page":     opts.Page,
 		"per_page": opts.PerPage,
 	})
 }
@@ -363,7 +363,7 @@ func (h *BookHandler) ListMyBooksGrouped(w http.ResponseWriter, r *http.Request)
 	if len(libraryIDs) == 0 {
 		respond.JSON(w, http.StatusOK, map[string]any{
 			"items": []any{}, "total": 0, "book_total": 0,
-			"page": 1, "per_page": opts.PerPage,
+			"page": opts.Page, "per_page": opts.PerPage,
 		})
 		return
 	}
@@ -399,7 +399,7 @@ func (h *BookHandler) ListMyBooksGrouped(w http.ResponseWriter, r *http.Request)
 		"items":      items,
 		"total":      total,
 		"book_total": bookTotal,
-		"page":       max(opts.Page, 1),
+		"page":       opts.Page,
 		"per_page":   opts.PerPage,
 	})
 }

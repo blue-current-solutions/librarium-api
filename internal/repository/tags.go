@@ -11,6 +11,7 @@ import (
 	"github.com/fireball1725/librarium-api/internal/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -58,6 +59,13 @@ func (r *TagRepo) FindByID(ctx context.Context, id uuid.UUID) (*models.Tag, erro
 	return t, nil
 }
 
+// isUniqueViolation reports a Postgres 23505, which for tags is the
+// UNIQUE (library_id, name) constraint.
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
 func (r *TagRepo) Create(ctx context.Context, id, libraryID uuid.UUID, name, color string, createdBy uuid.UUID) (*models.Tag, error) {
 	const q = `
 		INSERT INTO tags (id, library_id, name, color, created_by)
@@ -65,6 +73,9 @@ func (r *TagRepo) Create(ctx context.Context, id, libraryID uuid.UUID, name, col
 		RETURNING id, library_id, name, COALESCE(color,''), created_at`
 	t, err := scanTag(r.db.QueryRow(ctx, q, id, libraryID, name, color, createdBy))
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrDuplicate
+		}
 		return nil, fmt.Errorf("inserting tag: %w", err)
 	}
 	return t, nil
@@ -80,6 +91,9 @@ func (r *TagRepo) Update(ctx context.Context, id uuid.UUID, name, color string) 
 		return nil, ErrNotFound
 	}
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrDuplicate
+		}
 		return nil, fmt.Errorf("updating tag: %w", err)
 	}
 	return t, nil

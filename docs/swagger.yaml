@@ -1657,9 +1657,8 @@ definitions:
         type: array
       assign_books:
         description: |-
-          AssignBooks: when accepting arcs, also assign existing series books
-          whose position falls within each arc's vol_start / vol_end range.
-          Defaults to true when omitted (server-side via *bool).
+          Opt in to filing existing Unsorted books (including previously cleared
+          ones) into a newly accepted arc, if exactly one arc covers the position.
         type: boolean
       fields:
         description: |-
@@ -8703,10 +8702,10 @@ paths:
       - application/json
       description: Writes accepted fields / arcs onto the target series. Body lets
         the user partially accept (`fields` / `arc_indices`); empty body accepts everything.
-        Arc proposals are destructive — accepting deletes every existing arc on the
-        series and replaces it with the proposed arcs (book→arc assignments are cleared
-        via ON DELETE SET NULL and re-derived from each new arc's volume range, unless
-        `assign_books=false`).
+        Arc proposals add new arcs without replacing existing arcs or assignments.
+        Set `assign_books=true` to file existing Unsorted books, including previously
+        cleared books, where exactly one arc covers the position and that arc was
+        just added.
       parameters:
       - description: Library UUID
         in: path
@@ -9393,12 +9392,12 @@ paths:
     post:
       consumes:
       - application/json
-      description: 'Sets the position of a book within a series (insert or update).
-        When `arc_id` is present in the body the book is also assigned to that arc;
-        pass an empty string to clear an existing arc assignment without changing
-        it implicitly. `position_end` is the last volume the book covers, for an omnibus:
-        a number sets it, null clears it, and leaving it out keeps what was stored.
-        It must not be less than `position`; equal to it means no span.'
+      description: Sets the position of a book within a series. An omitted `arc_id`
+        preserves existing assignments and infers an arc only for a new membership
+        where exactly one bounded range covers its start. Pass a UUID to assign or
+        an empty string to clear. For `position_end`, a number sets the end, null
+        clears it, and omission keeps it unless the start moves to or past it. Start
+        and end are rounded to one decimal before comparison; equal means no span.
       parameters:
       - description: Library UUID
         in: path
@@ -10423,6 +10422,13 @@ paths:
               error:
                 type: string
             type: object
+        "409":
+          description: Conflict
+          schema:
+            properties:
+              error:
+                type: string
+            type: object
       security:
       - BearerAuth: []
       summary: Create a tag
@@ -10520,6 +10526,13 @@ paths:
             type: object
         "404":
           description: Not Found
+          schema:
+            properties:
+              error:
+                type: string
+            type: object
+        "409":
+          description: Conflict
           schema:
             properties:
               error:

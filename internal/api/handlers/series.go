@@ -235,7 +235,7 @@ func (h *SeriesHandler) ListSeriesBooks(w http.ResponseWriter, r *http.Request) 
 // UpsertSeriesBook godoc
 //
 // @Summary     Add or update a book in a series
-// @Description Sets the position of a book within a series (insert or update). When `arc_id` is present in the body the book is also assigned to that arc; pass an empty string to clear an existing arc assignment without changing it implicitly. `position_end` is the last volume the book covers, for an omnibus: a number sets it, null clears it, and leaving it out keeps what was stored. It must not be less than `position`; equal to it means no span.
+// @Description Sets the position of a book within a series. An omitted `arc_id` preserves existing assignments and infers an arc only for a new membership where exactly one bounded range covers its start. Pass a UUID to assign or an empty string to clear. For `position_end`, a number sets the end, null clears it, and omission keeps it unless the start moves to or past it. Start and end are rounded to one decimal before comparison; equal means no span.
 // @Tags        series
 // @Accept      json
 // @Security    BearerAuth
@@ -253,7 +253,7 @@ func (h *SeriesHandler) UpsertSeriesBook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// arc_id semantics:
-	//   field absent       → leave existing arc assignment untouched
+	//   field absent       → preserve existing assignments or infer on insert
 	//   "" (empty string)  → clear the arc assignment
 	//   "<uuid>"           → assign to that arc
 	// position_end has the same three states, which is why it is read raw:
@@ -293,7 +293,7 @@ func (h *SeriesHandler) UpsertSeriesBook(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if err := h.svc.UpsertSeriesBook(r.Context(), seriesID, bookID, body.Position, end, arcID); err != nil {
-		if errors.Is(err, service.ErrSpanEndsBeforeStart) {
+		if errors.Is(err, repository.ErrSpanEndsBeforeStart) || errors.Is(err, repository.ErrInvalidSeriesPosition) {
 			respond.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}

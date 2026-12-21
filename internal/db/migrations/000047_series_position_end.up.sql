@@ -16,4 +16,7 @@ ALTER TABLE book_series ADD COLUMN position_end NUMERIC(6,1);
 
 ALTER TABLE book_series
     ADD CONSTRAINT book_series_position_end_after_start
-    CHECK (position_end IS NULL OR position_end > position);
+    CHECK (position_end IS NULL OR (
+        position <> 'NaN'::numeric AND position_end <> 'NaN'::numeric
+        AND position_end > position
+    ));

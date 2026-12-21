@@ -39,6 +39,20 @@ type PromotionResult struct {
 	Matched int
 }
 
+// heldStoredSpanCoversSQL matches the slot policy in seriesBookCountValue:
+// only whole interior positions and the actual end are covered in addition
+// to the start. A fractional side story is not covered just by being inside
+// the range; neither is anything inside the range of an unheld omnibus.
+func heldStoredSpanCoversSQL(seriesID, position string) string {
+	return `EXISTS (SELECT 1 FROM book_series span
+		JOIN series owner ON owner.id = span.series_id
+		JOIN held_books hb ON hb.book_id = span.book_id AND hb.library_id = owner.library_id AND hb.deleted_at IS NULL
+		WHERE span.series_id = ` + seriesID + `
+		  AND ` + position + ` > span.position
+		  AND ` + position + ` <= span.position_end
+		  AND (` + position + ` = trunc(` + position + `) OR ` + position + ` = span.position_end))`
+}
+
 // PromoteVolumes creates a book for every volume of a series that does not have
 // one, and links the volumes that do.
 //
@@ -139,8 +153,8 @@ func (r *SeriesRepo) PromoteVolumes(ctx context.Context, seriesID uuid.UUID) (Pr
 		                    WHERE sv.series_id = $1 AND sv.position = p)
 		   AND NOT EXISTS (SELECT 1 FROM book_series bs
 		                    WHERE bs.series_id = $1
-		                      AND (bs.position = p
-		                           OR p BETWEEN bs.position AND bs.position_end))
+		                      AND bs.position = p)
+           AND NOT `+heldStoredSpanCoversSQL("$1", "p")+`
 		ON CONFLICT (series_id, position) DO NOTHING`, seriesID); err != nil {
 		return out, fmt.Errorf("recording the volumes a total implies: %w", err)
 	}
@@ -200,13 +214,11 @@ func (r *SeriesRepo) PromoteVolumes(ctx context.Context, seriesID uuid.UUID) (Pr
 		SELECT sv.id, sv.position, COALESCE(sv.title, '')
 		  FROM series_volumes sv
 		 WHERE sv.series_id = $1 AND sv.book_id IS NULL
-		   AND (NOT EXISTS (SELECT 1 FROM book_series span
-		                     WHERE span.series_id = $1
-		                       AND sv.position > span.position
-		                       AND sv.position <= span.position_end)
+		   AND (NOT `+heldStoredSpanCoversSQL("$1", "sv.position")+`
 		        OR EXISTS (SELECT 1 FROM book_series exact
 		                    WHERE exact.series_id = $1
-		                      AND exact.position = sv.position))
+		                      AND exact.position = sv.position
+                            AND NOT EXISTS (SELECT 1 FROM series_volumes linked WHERE linked.book_id = exact.book_id)))
 		 ORDER BY sv.position`, seriesID)
 	if err != nil {
 		return out, fmt.Errorf("listing unpromoted volumes: %w", err)

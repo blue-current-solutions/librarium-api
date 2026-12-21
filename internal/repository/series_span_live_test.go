@@ -26,10 +26,10 @@ func newSpanFixture(t *testing.T, name string, total int) *spanFixture {
 	pool, ctx := tiersPool(t)
 	f := &spanFixture{pool: pool, ctx: ctx, repo: NewSeriesRepo(pool), seriesID: uuid.New()}
 	if err := pool.QueryRow(ctx, `SELECT id FROM libraries LIMIT 1`).Scan(&f.libraryID); err != nil {
-		t.Skipf("no library: %v", err)
+		t.Fatalf("no library: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT id FROM media_types LIMIT 1`).Scan(&f.mediaType); err != nil {
-		t.Skipf("no media type: %v", err)
+		t.Fatalf("no media type: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO series (id, library_id, name, total_count) VALUES ($1, $2, $3, $4)`,
@@ -70,7 +70,7 @@ func (f *spanFixture) hold(t *testing.T, title string, position float64, end *fl
 	if end != nil {
 		span = SpanEnd{Set: true, Value: end}
 	}
-	if err := f.repo.UpsertBook(f.ctx, f.seriesID, id, position, span); err != nil {
+	if err := f.repo.UpsertBook(f.ctx, f.seriesID, id, position, span, nil); err != nil {
 		t.Fatalf("placing %s: %v", title, err)
 	}
 	return id
@@ -163,7 +163,7 @@ func TestUpsertKeepsAStoredEndUnlessToldOtherwise(t *testing.T) {
 	f := newSpanFixture(t, "ZZ upsert span series", 6)
 	omnibus := f.hold(t, "ZZ upsert Vols. 1-3", 1, ptr(3))
 
-	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 1, SpanEnd{}); err != nil {
+	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 1, SpanEnd{}, nil); err != nil {
 		t.Fatalf("re-placing without an end: %v", err)
 	}
 	if end := f.storedEnd(t, omnibus); end == nil || *end != 3 {
@@ -172,17 +172,17 @@ func TestUpsertKeepsAStoredEndUnlessToldOtherwise(t *testing.T) {
 
 	// Moving the start past the end drops the end rather than failing the
 	// write over a field the caller never sent.
-	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 3, SpanEnd{}); err != nil {
+	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 3, SpanEnd{}, nil); err != nil {
 		t.Fatalf("moving the start onto the end: %v", err)
 	}
 	if end := f.storedEnd(t, omnibus); end != nil {
 		t.Errorf("a start moved onto the end left the end at %v, want none", *end)
 	}
 
-	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 1, SpanEnd{Set: true, Value: ptr(3)}); err != nil {
+	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 1, SpanEnd{Set: true, Value: ptr(3)}, nil); err != nil {
 		t.Fatalf("setting the end: %v", err)
 	}
-	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 1, SpanEnd{Set: true}); err != nil {
+	if err := f.repo.UpsertBook(f.ctx, f.seriesID, omnibus, 1, SpanEnd{Set: true}, nil); err != nil {
 		t.Fatalf("clearing the end: %v", err)
 	}
 	if end := f.storedEnd(t, omnibus); end != nil {
@@ -204,12 +204,23 @@ func TestUpsertKeepsAStoredEndUnlessToldOtherwise(t *testing.T) {
 // time the run is promoted, which is the bug again by a different road.
 func TestPromotionLeavesSpannedVolumesAlone(t *testing.T) {
 	f := newSpanFixture(t, "ZZ promotion span series", 4)
-	f.hold(t, "ZZ promotion span Vols. 1-3", 1, ptr(3))
+	f.hold(t, "ZZ promotion span Vols. 1-3.5", 1, ptr(3.5))
+	// This second span is not owned; it must not suppress inference of vol 5.
+	unheld := f.hold(t, "ZZ unheld span Vols. 4-5", 4, ptr(5))
+	if _, err := f.pool.Exec(f.ctx, `DELETE FROM copies WHERE book_id = $1`, unheld); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(f.ctx, `UPDATE series SET total_count = 5 WHERE id = $1`, f.seriesID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.bookCount(t); got != 4 {
+		t.Fatalf("held span should cover 1, 2, 3 and 3.5; got %d slots", got)
+	}
 
 	// Volume two is one a provider listed; three is only implied by the total.
 	if _, err := f.pool.Exec(f.ctx,
-		`INSERT INTO series_volumes (id, series_id, position, title) VALUES ($1, $2, 2, 'ZZ provider vol 2')`,
-		uuid.New(), f.seriesID); err != nil {
+		`INSERT INTO series_volumes (id, series_id, position, title) VALUES ($1, $4, 2, 'ZZ provider vol 2'), ($2, $4, 2.5, 'ZZ side story'), ($3, $4, 3.5, 'ZZ fractional endpoint')`,
+		uuid.New(), uuid.New(), uuid.New(), f.seriesID); err != nil {
 		t.Fatalf("recording volume two: %v", err)
 	}
 
@@ -217,10 +228,10 @@ func TestPromotionLeavesSpannedVolumesAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("promoting: %v", err)
 	}
-	// Four is the only real gap. One never became a volume to match, because
-	// the omnibus already sits there.
-	if got.Matched != 0 || got.Promoted != 1 {
-		t.Errorf("promotion reported %+v, want 0 matched and 1 promoted", got)
+	// The side story is a gap despite sitting inside the range. Five is a gap
+	// because the second omnibus is unheld.
+	if got.Matched != 0 || got.Promoted != 2 {
+		t.Errorf("promotion reported %+v, want 0 matched and 2 promoted", got)
 	}
 
 	// The provider's volume two stays on record, unpromoted: the provider saw
@@ -252,8 +263,8 @@ func TestPromotionLeavesSpannedVolumesAlone(t *testing.T) {
 		placeholders = append(placeholders, p)
 	}
 	rows.Close()
-	if len(placeholders) != 1 || placeholders[0] != 4 {
-		t.Errorf("promotion made placeholders at %v, want only volume 4", placeholders)
+	if len(placeholders) != 3 || placeholders[0] != 2.5 || placeholders[1] != 4 || placeholders[2] != 5 {
+		t.Errorf("promotion made placeholders at %v, want 2.5, the unheld span at 4, and the inferred 5", placeholders)
 	}
 
 	var inferred int

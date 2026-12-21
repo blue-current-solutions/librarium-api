@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/fireball1725/librarium-api/internal/models"
@@ -70,6 +71,25 @@ func seriesStatusCountExpr(callerArg int, status string) string {
           ) = '%s')`, callerArg, status)
 }
 
+// seriesGenresSubquery reads a series' genres from the shared vocabulary.
+//
+// It replaced the free-text column of the same name, which was never checked
+// against anything: "Science Fiction", "Science fiction" and "Sci-Fi" were
+// three separate values on one facet, and "Comics" sat among them describing a
+// format rather than a genre. Books have always keyed genre through a join into
+// this table; series do now, so the word means the same thing on both surfaces.
+//
+// Ordered by name so the array is stable across reads and two identical series
+// cannot render differently.
+const seriesGenresSubquery = `(
+	SELECT COALESCE(array_agg(g2.name ORDER BY g2.name), '{}')
+	  FROM series_genres sg JOIN genres g2 ON g2.id = sg.genre_id
+	 WHERE sg.series_id = s.id
+)`
+
+// seriesBookCountValue is the same count without its alias, for the places that
+// run before the SELECT list exists.
+
 // seriesBookCountExpr counts the volumes of a series the library actually holds.
 //
 // It used to be a plain COUNT over book_series, which counts every book recorded
@@ -97,24 +117,6 @@ func seriesStatusCountExpr(callerArg int, status string) string {
 // and every whole volume from its start to its end is covered. Half positions
 // inside the span are not: they are side stories, and a "Vols. 1-3" says
 // nothing about whether it prints volume 2.5.
-// seriesGenresSubquery reads a series' genres from the shared vocabulary.
-//
-// It replaced the free-text column of the same name, which was never checked
-// against anything: "Science Fiction", "Science fiction" and "Sci-Fi" were
-// three separate values on one facet, and "Comics" sat among them describing a
-// format rather than a genre. Books have always keyed genre through a join into
-// this table; series do now, so the word means the same thing on both surfaces.
-//
-// Ordered by name so the array is stable across reads and two identical series
-// cannot render differently.
-const seriesGenresSubquery = `(
-	SELECT COALESCE(array_agg(g2.name ORDER BY g2.name), '{}')
-	  FROM series_genres sg JOIN genres g2 ON g2.id = sg.genre_id
-	 WHERE sg.series_id = s.id
-)`
-
-// seriesBookCountValue is the same count without its alias, for the places that
-// run before the SELECT list exists.
 const seriesBookCountValue = `(
 	           SELECT count(DISTINCT covered.position)
 	             FROM book_series bs2
@@ -802,24 +804,67 @@ type SpanEnd struct {
 	Value *float64
 }
 
-// UpsertBook places a book in a series.
-//
-// When the end is left alone and the position moves to or past it, the stored
-// end is dropped rather than refused: the reader moved the start, and a span
-// that now ends before it began says nothing. Refusing would turn a position
-// edit into an error about a field the caller never sent.
-func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, end SpanEnd) error {
-	_, err := r.db.Exec(ctx, `
-		INSERT INTO book_series (book_id, series_id, position, position_end)
-		VALUES ($1, $2, $3, CASE WHEN $4 THEN $5::numeric END)
+// ErrInvalidSeriesPosition signals a number that cannot fit NUMERIC(6,1).
+var ErrInvalidSeriesPosition = errors.New("position must fit numeric(6,1)")
+
+// ErrSpanEndsBeforeStart compares the endpoints at their storage precision.
+var ErrSpanEndsBeforeStart = errors.New("position_end must not be before position")
+
+func normaliseSeriesPosition(p float64) (float64, error) {
+	p = math.Round(p*10) / 10
+	if math.IsNaN(p) || math.Abs(p) > 99999.9 {
+		return 0, ErrInvalidSeriesPosition
+	}
+	return p, nil
+}
+
+// normaliseSpanEnd takes a start that is already at storage precision. An
+// equal end represents a single position, so it is stored as no span.
+func normaliseSpanEnd(position float64, end *float64) (*float64, error) {
+	if end == nil {
+		return nil, nil
+	}
+	p, err := normaliseSeriesPosition(*end)
+	if err != nil {
+		return nil, fmt.Errorf("position_end: %w", err)
+	}
+	if p < position {
+		return nil, ErrSpanEndsBeforeStart
+	}
+	if p == position {
+		return nil, nil
+	}
+	return &p, nil
+}
+
+// UpsertBook places a book and infers an arc only for new memberships.
+// A nil arcID preserves any existing assignment, including NULL; the zero
+// UUID clears it. When an omitted end would become invalid after moving the
+// start, drop it rather than rejecting a field the caller did not send.
+func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, end SpanEnd, arcID *uuid.UUID) error {
+	position, err := normaliseSeriesPosition(position)
+	if err != nil {
+		return err
+	}
+	if end.Set {
+		end.Value, err = normaliseSpanEnd(position, end.Value)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = r.db.Exec(ctx, `
+		INSERT INTO book_series (book_id, series_id, position, position_end, arc_id)
+		VALUES ($1, $2, $3::numeric(6,1), CASE WHEN $4 THEN $5::numeric END,
+			CASE WHEN $6::uuid IS NULL THEN `+uniqueArcSQL("$2", "$3::numeric(6,1)")+`
+			     ELSE NULLIF($6, '00000000-0000-0000-0000-000000000000') END)
 		ON CONFLICT (book_id, series_id) DO UPDATE SET
 			position = EXCLUDED.position,
 			position_end = CASE
 				WHEN $4 THEN EXCLUDED.position_end
 				WHEN book_series.position_end > EXCLUDED.position THEN book_series.position_end
-			END`,
-		bookID, seriesID, position, end.Set, end.Value,
-	)
+			END,
+			arc_id = CASE WHEN $6 IS NULL THEN book_series.arc_id ELSE EXCLUDED.arc_id END`,
+		bookID, seriesID, position, end.Set, end.Value, arcID)
 	if err != nil {
 		return fmt.Errorf("upserting series book: %w", err)
 	}
