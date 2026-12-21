@@ -88,35 +88,6 @@ func TestDownloadCoverFailures(t *testing.T) {
 			wantErr: ErrCoverUnreachable,
 		},
 		{
-			name: "host never answers",
-			url: func() string {
-				return serve(t, func(w http.ResponseWriter, r *http.Request) {
-					select {
-					case <-r.Context().Done():
-					case <-time.After(5 * time.Second):
-					}
-				}).URL
-			},
-			client:  &http.Client{Timeout: 50 * time.Millisecond},
-			wantErr: ErrCoverTimeout,
-		},
-		{
-			name: "host stalls mid-body",
-			url: func() string {
-				return serve(t, func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "image/png")
-					_, _ = w.Write(pngHeader)
-					w.(http.Flusher).Flush()
-					select {
-					case <-r.Context().Done():
-					case <-time.After(5 * time.Second):
-					}
-				}).URL
-			},
-			client:  &http.Client{Timeout: 100 * time.Millisecond},
-			wantErr: ErrCoverTimeout,
-		},
-		{
 			name: "html served as a jpeg",
 			url: func() string {
 				return serve(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -169,6 +140,57 @@ func TestDownloadCoverFailures(t *testing.T) {
 	}
 }
 
+func TestDownloadCoverTimeoutAfterTLS(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		startedBody  bool
+		callerBudget bool
+	}{
+		{name: "waiting for headers"},
+		{name: "reading body", startedBody: true},
+		{name: "caller deadline while reading body", startedBody: true, callerBudget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			phaseReached := make(chan struct{})
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.startedBody {
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = w.Write(pngHeader)
+					w.(http.Flusher).Flush()
+				}
+				close(phaseReached)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+			}))
+			defer srv.Close()
+
+			client := srv.Client()
+			const testBudget = 350 * time.Millisecond
+			ctx := context.Background()
+			if tc.callerBudget {
+				client.Timeout = coverFetchTimeout
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, testBudget)
+				defer cancel()
+			} else {
+				client.Timeout = testBudget
+			}
+			_, _, err := (&BookService{coverClient: client}).downloadCover(ctx, srv.URL)
+			select {
+			case <-phaseReached:
+			default:
+				t.Fatal("request timed out before reaching the TLS server's test phase")
+			}
+			if !errors.Is(err, ErrCoverTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("error = %v, want cover timeout wrapping the deadline", err)
+			}
+		})
+	}
+}
+
 func TestDownloadCoverUpstreamStatus(t *testing.T) {
 	srv := serve(t, func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "gone", http.StatusNotFound)
@@ -183,13 +205,19 @@ func TestDownloadCoverUpstreamStatus(t *testing.T) {
 // A caller that went away isn't the host's fault, so it mustn't come back as
 // a timeout or an unreachable host.
 func TestDownloadCoverCallerCancelled(t *testing.T) {
+	started := make(chan struct{})
 	srv := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		close(started)
 		<-r.Context().Done()
 	})
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 	_, _, err := (&BookService{}).downloadCover(ctx, srv.URL)
 	if err == nil || errors.Is(err, ErrCoverTimeout) || errors.Is(err, ErrCoverUnreachable) {

@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/fireball1725/librarium-api/internal/config"
 )
 
 // Cover download failures. Each one is the remote host's doing rather than
@@ -34,10 +36,10 @@ var (
 	ErrCoverTooLarge = errors.New("cover image is larger than 10 MB")
 )
 
-// coverFetchTimeout bounds a whole cover download, headers and body. The
-// default client has no timeout, so a blackholed host held the request open
-// until the reverse proxy gave up at 60 s and the user saw a bare 504.
-const coverFetchTimeout = 20 * time.Second
+// Leave time for API middleware and writing the JSON error before the
+// server's write deadline. The client timeout covers redirects and reads
+// until the response body is finished, not just the initial connection.
+const coverFetchTimeout = config.HTTPWriteTimeout - 5*time.Second
 
 // maxCoverBytes matches the upload limit in api/uploads. An image over it is
 // refused rather than cut short: a truncated file was stored and served as a
@@ -123,11 +125,11 @@ func (s *BookService) downloadCover(ctx context.Context, sourceURL string) ([]by
 // job was stopped) is neither, and keeps its own error.
 func classifyCoverTransportErr(ctx context.Context, host string, err error) error {
 	if errors.Is(ctx.Err(), context.Canceled) {
-		return fmt.Errorf("downloading cover: %w", err)
+		return fmt.Errorf("downloading cover: %w", ctx.Err())
 	}
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-		return fmt.Errorf("%w: %s: %v", ErrCoverTimeout, host, err)
+		return fmt.Errorf("%w: %s: %w", ErrCoverTimeout, host, err)
 	}
 	return fmt.Errorf("%w %s: %v", ErrCoverUnreachable, host, err)
 }

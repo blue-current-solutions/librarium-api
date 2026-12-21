@@ -614,7 +614,7 @@ func main() {
 		Addr:         addr,
 		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		WriteTimeout: config.HTTPWriteTimeout,
 		IdleTimeout:  60 * time.Second,
 		// Cap request headers at 1 MiB so a malformed client can't pin a
 		// goroutine on an unbounded header read. Per-handler limits cover

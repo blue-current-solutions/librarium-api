@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// HTTPWriteTimeout is the server's default response write budget.
+const HTTPWriteTimeout = 15 * time.Second
+
 type Config struct {
 	Host                  string
 	Port                  string

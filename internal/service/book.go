@@ -671,6 +671,9 @@ func (s *BookService) FetchCoverFromURL(ctx context.Context, bookID, callerID uu
 		slog.Warn("cover fetch failed", "url", sourceURL, "book_id", bookID, "error", err)
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	slog.Debug("cover fetched", "url", sourceURL, "bytes", len(data), "mime", mime, "book_id", bookID)
 	return s.storeCover(ctx, bookID, callerID, data, mime, sourceURL)

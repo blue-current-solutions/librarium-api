@@ -4,6 +4,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +86,9 @@ func (h *BookHandler) FetchBookCover(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.svc.FetchCoverFromURL(r.Context(), bookID, claims.UserID, body.URL); err != nil {
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			return // The caller has gone away; there is no response to write.
+		}
 		if status, msg, ok := coverFetchError(err, body.URL); ok {
 			respond.Error(w, status, msg)
 			return
