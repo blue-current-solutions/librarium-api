@@ -1738,9 +1738,11 @@ paths:
   /admin/books/{book_id}:
     delete:
       description: |-
-        Permanently deletes the books row and cascades through all
-        libraries, editions, user interactions, loans, and any other
-        references. Use with care.
+        Permanently deletes a book that no library holds. Copies already
+        removed from a library are purged with it, along with their
+        loans and photos, and editions, user interactions and other
+        references to the book go too. Returns 409 if any library still
+        holds a copy: remove the book from each library first.
       parameters:
       - description: Book UUID
         in: path
@@ -1773,6 +1775,13 @@ paths:
             type: object
         "404":
           description: Not Found
+          schema:
+            properties:
+              error:
+                type: string
+            type: object
+        "409":
+          description: Conflict
           schema:
             properties:
               error:

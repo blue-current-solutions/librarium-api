@@ -437,9 +437,12 @@ func (s *BookService) UpdateBook(ctx context.Context, id uuid.UUID, req BookRequ
 	return s.books.FindByID(ctx, id, uuid.Nil, uuid.Nil)
 }
 
-// DeleteBook permanently deletes a book. Cascades through copies,
-// book_editions, user_book_interactions, loans, ai_suggestions, and every
-// other FK that references the book. Admin-only at the handler layer.
+// DeleteBook permanently deletes a book that no library holds any more. Copies
+// removed from a library (soft-deleted) are purged with it, along with their
+// loans and photos; book_editions, user_book_interactions, ai_suggestions and
+// the other rows keyed on the book cascade in the database. A book with a live
+// copy anywhere is refused with repository.ErrInUse: remove it from each
+// library first. Admin-only at the handler layer.
 func (s *BookService) DeleteBook(ctx context.Context, id uuid.UUID) error {
 	return s.books.Delete(ctx, id)
 }

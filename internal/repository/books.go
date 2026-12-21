@@ -14,6 +14,7 @@ import (
 	"github.com/fireball1725/librarium-api/internal/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -1202,13 +1203,59 @@ func (r *BookRepo) Touch(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
+// Delete permanently removes a work. Returns ErrNotFound if there is no such
+// book, and ErrInUse if any library still holds a live copy of it.
+//
+// copies.book_id is ON DELETE RESTRICT, the one foreign key onto books that
+// does not cascade, so a bare DELETE FROM books fails on any copy row at all.
+// Removing a book from a library only soft-deletes its copies, which left every
+// detached book impossible to purge. Soft-deleted copies are what a purge is
+// for, so they go first, in the same transaction; their loans and copy_photos
+// cascade from copies. Live copies are someone's shelf and are refused rather
+// than swept away.
+//
+// The book row is locked first so a concurrent add cannot insert a copy between
+// the check and the delete (the copy's FK check needs a share lock on it). A
+// copy restored by a concurrent UPDATE is not blocked by that lock, but the
+// copies DELETE only takes rows still soft-deleted, so the restored copy stays
+// and the RESTRICT turns the book DELETE into ErrInUse rather than data loss.
 func (r *BookRepo) Delete(ctx context.Context, id uuid.UUID) error {
-	result, err := r.db.Exec(ctx, `DELETE FROM books WHERE id = $1`, id)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
+		return fmt.Errorf("beginning book delete: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM books WHERE id = $1 FOR UPDATE`, id).Scan(&locked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("locking book: %w", err)
+	}
+
+	var live bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM copies WHERE book_id = $1 AND deleted_at IS NULL)`, id,
+	).Scan(&live); err != nil {
+		return fmt.Errorf("checking live copies: %w", err)
+	}
+	if live {
+		return ErrInUse
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM copies WHERE book_id = $1 AND deleted_at IS NOT NULL`, id); err != nil {
+		return fmt.Errorf("purging removed copies: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM books WHERE id = $1`, id); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return ErrInUse
+		}
 		return fmt.Errorf("deleting book: %w", err)
 	}
-	if result.RowsAffected() == 0 {
-		return ErrNotFound
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing book delete: %w", err)
 	}
 	return nil
 }
