@@ -234,7 +234,7 @@ func (h *SeriesHandler) ListSeriesBooks(w http.ResponseWriter, r *http.Request) 
 // UpsertSeriesBook godoc
 //
 // @Summary     Add or update a book in a series
-// @Description Sets the position of a book within a series (insert or update). When `arc_id` is present in the body the book is also assigned to that arc; pass an empty string to clear an existing arc assignment without changing it implicitly.
+// @Description Sets the position of a book within a series (insert or update). An omitted `arc_id` keeps any existing assignment; for a new membership it infers an arc only when exactly one bounded range covers the start. Pass an arc UUID to assign it explicitly, or an empty string to leave it Unsorted.
 // @Tags        series
 // @Accept      json
 // @Security    BearerAuth

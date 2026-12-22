@@ -762,13 +762,19 @@ func (r *SeriesRepo) ListOrphanBooks(ctx context.Context, libraryID uuid.UUID, m
 	return out, rows.Err()
 }
 
-func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64) error {
+// UpsertBook infers an arc only for new memberships. An existing NULL may
+// be a deliberate choice to remain unsorted, even when the book moves.
+// A nil arcID leaves existing assignments alone; the zero UUID clears one.
+func (r *SeriesRepo) UpsertBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, arcID *uuid.UUID) error {
 	_, err := r.db.Exec(ctx, `
-		INSERT INTO book_series (book_id, series_id, position)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (book_id, series_id) DO UPDATE SET position = EXCLUDED.position`,
-		bookID, seriesID, position,
-	)
+		INSERT INTO book_series (book_id, series_id, position, arc_id)
+		VALUES ($1, $2, $3::numeric(6,1), CASE WHEN $4::uuid IS NULL
+			THEN `+uniqueArcSQL("$2", "$3::numeric(6,1)")+`
+			ELSE NULLIF($4, '00000000-0000-0000-0000-000000000000') END)
+		ON CONFLICT (book_id, series_id) DO UPDATE SET
+			position = EXCLUDED.position,
+			arc_id = CASE WHEN $4 IS NULL THEN book_series.arc_id ELSE EXCLUDED.arc_id END`,
+		bookID, seriesID, position, arcID)
 	if err != nil {
 		return fmt.Errorf("upserting series book: %w", err)
 	}
