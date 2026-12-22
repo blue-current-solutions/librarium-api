@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -50,6 +49,10 @@ type BookService struct {
 
 	// locations files a new book's copy on a shelf; see SetLocationRepo.
 	locations *repository.CopyLocationRepo
+
+	// coverClient downloads covers. Nil means defaultCoverClient; tests set
+	// it to shorten the timeout.
+	coverClient *http.Client
 }
 
 // SetLocationRepo lets CreateBook file the new copy on a shelf.
@@ -714,45 +717,18 @@ func (s *BookService) GetBookCoverPath(ctx context.Context, bookID uuid.UUID) (f
 }
 
 // FetchCoverFromURL downloads a cover image from url, stores it on disk,
-// and replaces any existing cover for the book.
+// and replaces any existing cover for the book. A failure the remote host
+// causes is ErrUpstreamHTTP or one of the ErrCover sentinels in cover_fetch.go.
 func (s *BookService) FetchCoverFromURL(ctx context.Context, bookID, callerID uuid.UUID, sourceURL string) error {
 	slog.Debug("fetching cover", "url", sourceURL, "book_id", bookID)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
+	data, mime, err := s.downloadCover(ctx, sourceURL)
 	if err != nil {
-		return fmt.Errorf("building cover request: %w", err)
+		slog.Warn("cover fetch failed", "url", sourceURL, "book_id", bookID, "error", err)
+		return err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Librarium/1.0)")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("downloading cover: %w", err)
-	}
-	defer resp.Body.Close()
-
-	slog.Debug("cover fetch response",
-		"url", sourceURL,
-		"status", resp.StatusCode,
-		"content_type", resp.Header.Get("Content-Type"),
-		"content_length", resp.Header.Get("Content-Length"),
-	)
-
-	if resp.StatusCode >= 400 {
-		slog.Warn("cover fetch failed", "url", sourceURL, "status", resp.StatusCode, "book_id", bookID)
-		return ErrUpstreamHTTP{StatusCode: resp.StatusCode}
-	}
-
-	mime := resp.Header.Get("Content-Type")
-	if idx := strings.Index(mime, ";"); idx >= 0 {
-		mime = strings.TrimSpace(mime[:idx])
-	}
-	if mime == "" || !strings.HasPrefix(mime, "image/") {
-		mime = "image/jpeg"
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20)) // 10 MB cap
-	if err != nil {
-		return fmt.Errorf("reading cover body: %w", err)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	slog.Debug("cover fetched", "url", sourceURL, "bytes", len(data), "mime", mime, "book_id", bookID)

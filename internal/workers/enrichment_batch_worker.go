@@ -130,10 +130,13 @@ func (w *EnrichmentBatchWorker) Work(ctx context.Context, job *river.Job[models.
 			itemStatus = models.EnrichmentItemDone
 		}
 
-		// Optional AI cleanup pass — runs only on books that updated cleanly
-		// (skipped/failed books don't get retouched). Failures here are soft;
-		// the metadata is already in place, AI is best-effort post-processing.
-		if !failed && !skipped && batch.UseAICleanup && w.aiMeta != nil && !coverOnly {
+		// Optional AI cleanup pass — runs only on books whose metadata updated
+		// (skipped/failed books don't get retouched). A full enrichment whose
+		// covers all failed still applied its metadata, so it counts. Failures
+		// here are soft; the metadata is already in place, AI is best-effort
+		// post-processing.
+		metadataLanded := !failed || errors.Is(bookErr, ErrCoverFetchFailed)
+		if metadataLanded && !skipped && batch.UseAICleanup && w.aiMeta != nil && !coverOnly {
 			if cleanErr := w.runAIDescriptionCleanup(ctx, batch, bookID); cleanErr != nil {
 				slog.Warn("ai description cleanup failed",
 					"batch_id", batchID, "book_id", bookID, "error", cleanErr)
