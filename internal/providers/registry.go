@@ -152,7 +152,7 @@ const (
 	StatusMissed   = "missed" // didn't answer before the deadline
 )
 
-// ProviderStatus is what one provider did during a lookup.
+// ProviderStatus is what one provider did during a lookup or a search.
 type ProviderStatus struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"display_name"`
@@ -205,7 +205,7 @@ func lookupBarcode(ctx context.Context, kind, code string, lookups []barcodeLook
 		}(i, l)
 	}
 
-	// Same shape as SearchBooks: once one provider has answered, the rest get
+	// Like SearchBooks, once one provider answers without error, the rest get
 	// isbnDeadline and then we return what we have.
 	//
 	// Without this the lookup took as long as the slowest provider, so a
@@ -240,7 +240,7 @@ func lookupBarcode(ctx context.Context, kind, code string, lookups []barcodeLook
 				out = append(out, res.book)
 			}
 			remaining--
-			if deadlineC == nil && !unhurried {
+			if deadlineC == nil && !unhurried && res.status != StatusError {
 				deadline := time.NewTimer(isbnDeadline)
 				defer deadline.Stop()
 				deadlineC = deadline.C
@@ -265,7 +265,7 @@ func lookupBarcode(ctx context.Context, kind, code string, lookups []barcodeLook
 var lookupOverallDeadline = 10 * time.Second
 
 // isbnDeadline is how long LookupISBN waits for lagging providers once at
-// least one has answered.
+// least one has answered without error.
 //
 // Tighter than searchDeadline because the two are not the same act. A search
 // produces a list to browse, and a wider net is worth a wait. An ISBN lookup
@@ -312,75 +312,149 @@ func (r *Registry) BookSearchProviders() []BookSearchProvider {
 }
 
 // searchDeadline is how long SearchBooks waits for lagging providers once at
-// least one provider has already returned results.  A slow provider (e.g. Open
+// least one provider has answered without error. A slow provider (e.g. Open
 // Library search timing out at 15 s) will not hold up results from fast ones.
 // var, not const, so tests can shrink it rather than sleeping several real
 // seconds per case.
 var searchDeadline = 5 * time.Second
 
+// searchOverallDeadline bounds a whole search, including the wait for the
+// first answer.
+//
+// Without it a search where every provider hung waited on each provider's own
+// HTTP timeout, which is the same 15s as the server's WriteTimeout. The server
+// cut the connection first, so the client got a 502 from its proxy with no
+// body instead of a list of providers that didn't answer. It has to stay
+// comfortably below that WriteTimeout (cmd/api/main.go) so the handler still
+// has time to write the report.
+//
+// An Unhurried search has no overall deadline, the same as an Unhurried
+// lookup. var so tests can shrink it.
+var searchOverallDeadline = 10 * time.Second
+
 // SearchBooks queries all enabled BookSearchProviders concurrently and returns
 // as soon as every provider has responded OR the deadline is reached.
 func (r *Registry) SearchBooks(ctx context.Context, query string) []*BookResult {
-	providers := r.BookSearchProviders()
-	slog.InfoContext(ctx, "book search start", "query", query, "providers", len(providers))
-	if len(providers) == 0 {
-		return nil
+	results, _ := r.SearchBooksReport(ctx, query)
+	return results
+}
+
+// SearchBooksReport is SearchBooks plus what happened to each provider, so a
+// client can tell "nothing matched" apart from "the provider couldn't be
+// reached". A provider that answered with an empty list is StatusNoRecord.
+func (r *Registry) SearchBooksReport(ctx context.Context, query string) ([]*BookResult, []ProviderStatus) {
+	var calls []searchCall[*BookResult]
+	for _, p := range r.BookSearchProviders() {
+		info := p.Info()
+		calls = append(calls, searchCall[*BookResult]{name: info.Name, display: info.DisplayName, fn: p.SearchBooks})
+	}
+	return searchAll(ctx, "book", query, calls)
+}
+
+type searchCall[T any] struct {
+	name    string
+	display string
+	fn      func(context.Context, string) ([]T, error)
+}
+
+// searchAll asks every provider at once and returns what came back, in the
+// order it arrived, plus a status per provider in the order they were asked.
+// kind only labels the log lines.
+//
+// Book and series search used to each have their own copy of this loop, and
+// both threw a provider's error away after logging it, so a search where every
+// provider failed looked exactly like one where nothing matched.
+func searchAll[T any](ctx context.Context, kind, query string, calls []searchCall[T]) ([]T, []ProviderStatus) {
+	slog.InfoContext(ctx, kind+" search start", "query", query, "providers", len(calls))
+	if len(calls) == 0 {
+		return nil, nil
 	}
 
 	type result struct {
-		name  string
-		items []*BookResult
+		i      int
+		items  []T
+		status string
+		millis int64
 	}
 
-	ch := make(chan result, len(providers))
-	for _, p := range providers {
-		go func(bp BookSearchProvider) {
-			name := bp.Info().Name
-			items, err := bp.SearchBooks(ctx, query)
-			if err != nil {
-				slog.WarnContext(ctx, "book search provider error", "provider", name, "error", err)
-				ch <- result{name: name}
-				return
+	statuses := make([]ProviderStatus, len(calls))
+	for i, c := range calls {
+		statuses[i] = ProviderStatus{Name: c.name, DisplayName: c.display, Status: StatusMissed}
+	}
+
+	start := time.Now()
+	ch := make(chan result, len(calls))
+	for i, c := range calls {
+		go func(i int, c searchCall[T]) {
+			items, err := c.fn(ctx, query)
+			ms := time.Since(start).Milliseconds()
+			switch {
+			case err != nil:
+				slog.WarnContext(ctx, kind+" search provider error", "provider", c.name, "error", err)
+				ch <- result{i: i, status: StatusError, millis: ms}
+			case len(items) == 0:
+				ch <- result{i: i, status: StatusNoRecord, millis: ms}
+			default:
+				slog.InfoContext(ctx, kind+" search provider ok", "provider", c.name, "results", len(items))
+				ch <- result{i: i, items: items, status: StatusAnswered, millis: ms}
 			}
-			slog.InfoContext(ctx, "book search provider ok", "provider", name, "results", len(items))
-			ch <- result{name: name, items: items}
-		}(p)
+		}(i, c)
 	}
 
-	// deadlineC stays nil (blocks forever in the select below) until the
-	// first result arrives, matching searchDeadline's doc comment: lagging
-	// providers get searchDeadline *after* a fast one has already
-	// responded, not a flat searchDeadline from the start of the search.
-	// Before any result exists there's no fast provider to protect, so we
-	// wait unboundedly for the first one — each provider's own HTTP client
-	// timeout is still the real worst-case bound, since every goroutine
-	// below sends to ch when its call returns, success or error.
-	var deadlineC <-chan time.Time
+	// Only a successful reply (even an empty one) starts the grace period.
+	// An immediate failure must not cut off a provider that could still
+	// answer within the overall deadline.
+	var deadlineC, overallC <-chan time.Time
+	if !isUnhurried(ctx) {
+		overall := time.NewTimer(searchOverallDeadline)
+		defer overall.Stop()
+		overallC = overall.C
+	}
 
-	var out []*BookResult
-	remaining := len(providers)
+	var out []T
+	remaining := len(calls)
 	for remaining > 0 {
 		select {
 		case res := <-ch:
+			statuses[res.i].Status = res.status
+			statuses[res.i].Millis = res.millis
 			out = append(out, res.items...)
 			remaining--
-			if deadlineC == nil {
+			if deadlineC == nil && res.status != StatusError {
 				deadline := time.NewTimer(searchDeadline)
 				defer deadline.Stop()
 				deadlineC = deadline.C
 			}
 		case <-deadlineC:
-			slog.InfoContext(ctx, "book search deadline reached, returning partial results",
+			slog.InfoContext(ctx, kind+" search deadline reached, returning partial results",
 				"query", query, "waiting_on", remaining, "results_so_far", len(out))
-			slog.InfoContext(ctx, "book search done", "query", query, "total", len(out))
-			return out
+			return out, statuses
+		case <-overallC:
+			slog.InfoContext(ctx, kind+" search overall deadline reached",
+				"query", query, "waiting_on", remaining, "results_so_far", len(out))
+			return out, statuses
 		case <-ctx.Done():
-			return out
+			return out, statuses
 		}
 	}
 
-	slog.InfoContext(ctx, "book search done", "query", query, "total", len(out))
-	return out
+	slog.InfoContext(ctx, kind+" search done", "query", query, "total", len(out))
+	return out, statuses
+}
+
+// NoneReached reports whether a search or lookup asked at least one provider
+// and every one of them errored or missed the deadline, so an empty result
+// says nothing about whether the thing exists.
+func NoneReached(statuses []ProviderStatus) bool {
+	if len(statuses) == 0 {
+		return false
+	}
+	for _, st := range statuses {
+		if st.Status == StatusAnswered || st.Status == StatusNoRecord {
+			return false
+		}
+	}
+	return true
 }
 
 // ContributorProviders returns all enabled providers that implement ContributorProvider.
@@ -419,54 +493,21 @@ func (r *Registry) SeriesVolumesProvider(source string) SeriesVolumesProvider {
 
 // SearchSeries queries all enabled SeriesSearchProviders concurrently.
 func (r *Registry) SearchSeries(ctx context.Context, query string) []SeriesResult {
-	providers := r.SeriesSearchProviders()
-	if len(providers) == 0 {
-		return nil
-	}
+	results, _ := r.SearchSeriesReport(ctx, query)
+	return results
+}
 
-	type result struct {
-		items []SeriesResult
+// SearchSeriesReport is SearchSeries plus what happened to each provider.
+//
+// It shares SearchBooks' deadlines: one provider that hangs no longer holds
+// up a search every other provider has already answered, and searchDeadline
+// rather than isbnDeadline because this is a search, where the wider net is
+// worth the wait.
+func (r *Registry) SearchSeriesReport(ctx context.Context, query string) ([]SeriesResult, []ProviderStatus) {
+	var calls []searchCall[SeriesResult]
+	for _, p := range r.SeriesSearchProviders() {
+		info := p.Info()
+		calls = append(calls, searchCall[SeriesResult]{name: info.Name, display: info.DisplayName, fn: p.SearchSeries})
 	}
-
-	ch := make(chan result, len(providers))
-	for _, p := range providers {
-		go func(sp SeriesSearchProvider) {
-			items, err := sp.SearchSeries(ctx, query)
-			if err != nil {
-				slog.WarnContext(ctx, "series search provider error",
-					"provider", sp.Info().Name, "error", err)
-				ch <- result{}
-				return
-			}
-			ch <- result{items: items}
-		}(p)
-	}
-
-	// The third fan-out, and it had the same unbounded wait LookupISBN did:
-	// one provider that hangs holds up a search every other provider has
-	// already answered. searchDeadline rather than isbnDeadline because this
-	// is a search, and the wider net is worth the wait.
-	var deadlineC <-chan time.Time
-
-	var out []SeriesResult
-	remaining := len(providers)
-	for remaining > 0 {
-		select {
-		case res := <-ch:
-			out = append(out, res.items...)
-			remaining--
-			if deadlineC == nil {
-				deadline := time.NewTimer(searchDeadline)
-				defer deadline.Stop()
-				deadlineC = deadline.C
-			}
-		case <-deadlineC:
-			slog.InfoContext(ctx, "series search deadline reached, returning partial results",
-				"query", query, "waiting_on", remaining, "results_so_far", len(out))
-			return out
-		case <-ctx.Done():
-			return out
-		}
-	}
-	return out
+	return searchAll(ctx, "series", query, calls)
 }

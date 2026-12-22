@@ -70,6 +70,15 @@ func ErrorCode(w http.ResponseWriter, status int, code, msg string) {
 	json.NewEncoder(w).Encode(envelope{Error: msg, Code: code})
 }
 
+// ErrorCodeData is ErrorCode with a payload as well, for an error a client can
+// explain better with the details than with the message alone, such as which
+// metadata providers a failed search couldn't reach.
+func ErrorCodeData(w http.ResponseWriter, status int, code, msg string, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(envelope{Data: data, Error: msg, Code: code})
+}
+
 // ServerError logs the real Go error (for TUI debugging and structured logs),
 // stores it in the request context so the Logger middleware can surface it,
 // then responds with a generic 500 so internal details are not leaked to clients.
