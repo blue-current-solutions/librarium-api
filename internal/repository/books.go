@@ -243,7 +243,8 @@ func booksSelect(userStatusArg, loanLibraryArg int, loanLibraryIsSet, scoped boo
 		(
 			SELECT COALESCE(
 				json_agg(
-					json_build_object('series_id', s.id, 'series_name', s.name, 'position', bs.position)
+					json_build_object('series_id', s.id, 'series_name', s.name, 'position', bs.position,
+						'position_end', ` + seriesSpanEndSQL("bs") + `, 'stored_position_end', bs.position_end)
 					ORDER BY bs.position, s.name
 				),
 				'[]'::json
@@ -367,6 +368,17 @@ func (r *BookRepo) EnsureBookContributor(ctx context.Context, tx pgx.Tx, bookID,
 // active_loan_count) that mirror the list endpoint. Pass uuid.Nil for
 // internal lookups that don't need them.
 func (r *BookRepo) FindByID(ctx context.Context, id uuid.UUID, callerID uuid.UUID, libraryID uuid.UUID) (*models.Book, error) {
+	return r.findByID(ctx, r.db, id, callerID, libraryID)
+}
+
+// FindByIDInTx reads the response before committing the write that produced it.
+func (r *BookRepo) FindByIDInTx(ctx context.Context, tx pgx.Tx, id, callerID, libraryID uuid.UUID) (*models.Book, error) {
+	return r.findByID(ctx, tx, id, callerID, libraryID)
+}
+
+func (r *BookRepo) findByID(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id, callerID, libraryID uuid.UUID) (*models.Book, error) {
 	args := []any{id}
 	callerArg := 0
 	loanLibraryArg := 0
@@ -381,7 +393,7 @@ func (r *BookRepo) FindByID(ctx context.Context, id uuid.UUID, callerID uuid.UUI
 
 	q := booksSelect(callerArg, loanLibraryArg, false, false) + ` WHERE b.id = $1`
 
-	book, err := scanBook(r.db.QueryRow(ctx, q, args...))
+	book, err := scanBook(db.QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -495,6 +507,28 @@ type FilterCondition struct {
 type ConditionGroup struct {
 	Mode       string            `json:"mode"` // "AND" | "OR"
 	Conditions []FilterCondition `json:"conditions"`
+}
+
+// Book list paging. The handler applies these before it echoes page and
+// per_page, and the repository applies them again so a caller that skips the
+// handler (a worker, a test) still gets a bounded query.
+const (
+	DefaultBooksPerPage = 25
+	MaxBooksPerPage     = 200
+)
+
+// NormalizePaging returns the page and page size a list query will actually
+// use: page 1 when unset, DefaultBooksPerPage when unset, and
+// DefaultBooksPerPage again when the request is over MaxBooksPerPage. One
+// function so the response echoes exactly what the SQL ran with.
+func NormalizePaging(page, perPage int) (int, int) {
+	if perPage <= 0 || perPage > MaxBooksPerPage {
+		perPage = DefaultBooksPerPage
+	}
+	if page <= 0 {
+		page = 1
+	}
+	return page, perPage
 }
 
 type ListBooksOpts struct {
@@ -1014,12 +1048,7 @@ func (r *BookRepo) List(ctx context.Context, libraryID uuid.UUID, opts ListBooks
 }
 
 func (r *BookRepo) listScoped(ctx context.Context, libraryIDs []uuid.UUID, opts ListBooksOpts) ([]*models.Book, int, error) {
-	if opts.PerPage <= 0 || opts.PerPage > 200 {
-		opts.PerPage = 25
-	}
-	if opts.Page <= 0 {
-		opts.Page = 1
-	}
+	opts.Page, opts.PerPage = NormalizePaging(opts.Page, opts.PerPage)
 	offset := (opts.Page - 1) * opts.PerPage
 
 	f := r.buildBookFilter(libraryIDs, opts)

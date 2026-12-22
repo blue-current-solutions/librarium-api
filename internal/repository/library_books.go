@@ -32,7 +32,23 @@ func NewLibraryBookRepo(db *pgxpool.Pool) *LibraryBookRepo {
 	return &LibraryBookRepo{db: db}
 }
 
+// LockBookForCopy serializes the implicit add paths so the holding check and
+// an editionless copy's adoption both see the preceding add, if any.
+func (r *LibraryBookRepo) LockBookForCopy(ctx context.Context, tx pgx.Tx, bookID uuid.UUID) error {
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM books WHERE id = $1 FOR UPDATE`, bookID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("locking book for copy: %w", err)
+	}
+	return nil
+}
+
 // AddBookToLibrary records that a library holds a work, by creating a copy.
+// added is false when the library already held it. A book that does not exist
+// is ErrNotFound rather than a foreign-key error.
 //
 // Idempotent in the sense that matters: adding a book already in the library
 // does nothing rather than quietly giving you a second copy. Someone who
@@ -43,23 +59,65 @@ func NewLibraryBookRepo(db *pgxpool.Pool) *LibraryBookRepo {
 // The copy carries no edition, condition or location. That is the ordinary
 // case: adding a book is one action, and nobody meets the word "copy" until
 // they own two.
-func (r *LibraryBookRepo) AddBookToLibrary(ctx context.Context, tx pgx.Tx, libraryID, bookID uuid.UUID, addedBy *uuid.UUID) error {
+func (r *LibraryBookRepo) AddBookToLibrary(ctx context.Context, tx pgx.Tx, libraryID, bookID uuid.UUID, addedBy *uuid.UUID) (added bool, err error) {
+	if tx == nil {
+		tx, err = r.db.Begin(ctx)
+		if err != nil {
+			return false, fmt.Errorf("beginning library add: %w", err)
+		}
+		defer tx.Rollback(ctx)
+		added, err = r.AddBookToLibrary(ctx, tx, libraryID, bookID, addedBy)
+		if err != nil {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("committing library add: %w", err)
+		}
+		return added, nil
+	}
+	if err := r.LockBookForCopy(ctx, tx, bookID); err != nil {
+		return false, err
+	}
 	const q = `
 		INSERT INTO copies (library_id, book_id, acquired_by)
 		SELECT $1, $2, $3
 		 WHERE NOT EXISTS (
 		     SELECT 1 FROM copies
 		      WHERE library_id = $1 AND book_id = $2 AND deleted_at IS NULL)`
-	var err error
-	if tx != nil {
-		_, err = tx.Exec(ctx, q, libraryID, bookID, addedBy)
-	} else {
-		_, err = r.db.Exec(ctx, q, libraryID, bookID, addedBy)
-	}
+	tag, err := tx.Exec(ctx, q, libraryID, bookID, addedBy)
 	if err != nil {
-		return fmt.Errorf("adding book to library: %w", err)
+		return false, fmt.Errorf("adding book to library: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
+}
+
+// AddOrAdoptEditionCopy records a matched edition with the book and edition
+// already locked. An existing live editionless copy takes the edition rather
+// than creating a second object. File that exact copy, not the newest copy
+// of the edition (which might be one already on a different shelf).
+func (r *LibraryBookRepo) AddOrAdoptEditionCopy(ctx context.Context, tx pgx.Tx, libraryID, bookID, editionID, addedBy uuid.UUID, locationID *uuid.UUID) (alreadyHeld, adopted bool, err error) {
+	const q = `
+		WITH held AS (
+		    SELECT EXISTS(SELECT 1 FROM copies WHERE library_id = $1 AND book_id = $2 AND deleted_at IS NULL) AS present
+		), adopted AS (
+		    UPDATE copies SET edition_id = $3, location_id = COALESCE($5, location_id), updated_at = NOW()
+		     WHERE id = (
+		         SELECT id FROM copies
+		          WHERE library_id = $1 AND book_id = $2 AND edition_id IS NULL AND deleted_at IS NULL
+		          ORDER BY created_at, id LIMIT 1 FOR UPDATE)
+		    RETURNING id
+		), added AS (
+		    INSERT INTO copies (library_id, book_id, edition_id, acquired_by, location_id)
+		    SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM adopted)
+		    RETURNING id
+		)
+		SELECT present, EXISTS(SELECT 1 FROM adopted) FROM held
+		WHERE EXISTS(SELECT 1 FROM adopted) OR EXISTS(SELECT 1 FROM added)`
+	err = tx.QueryRow(ctx, q, libraryID, bookID, editionID, addedBy, locationID).Scan(&alreadyHeld, &adopted)
+	if err != nil {
+		return false, false, fmt.Errorf("recording matched edition copy: %w", err)
+	}
+	return alreadyHeld, adopted, nil
 }
 
 // RemoveBookFromLibrary stops a library holding a work, by soft-deleting every

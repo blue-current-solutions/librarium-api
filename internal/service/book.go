@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -50,6 +49,10 @@ type BookService struct {
 
 	// locations files a new book's copy on a shelf; see SetLocationRepo.
 	locations *repository.CopyLocationRepo
+
+	// coverClient downloads covers. Nil means defaultCoverClient; tests set
+	// it to shorten the timeout.
+	coverClient *http.Client
 }
 
 // SetLocationRepo lets CreateBook file the new copy on a shelf.
@@ -143,7 +146,14 @@ type BookRequest struct {
 	LocationID *uuid.UUID
 }
 
-func (s *BookService) CreateBook(ctx context.Context, libraryID, callerID uuid.UUID, req BookRequest) (*models.Book, error) {
+// CreateBook adds a book to a library, or, when the request's ISBN or another
+// identifier already belongs to an edition, records a copy of that edition.
+//
+// The match is global: an edition in another library, or on a work no library
+// holds any more, is reused rather than duplicated, since it is the same
+// printing. Nothing in the request is written to the matched work or edition;
+// the result says which supplied fields that left unapplied.
+func (s *BookService) CreateBook(ctx context.Context, libraryID, callerID uuid.UUID, req BookRequest) (*CreateBookResult, error) {
 	if req.LocationID != nil {
 		if s.locations == nil {
 			return nil, errors.New("filing on a shelf isn't set up")
@@ -156,49 +166,31 @@ func (s *BookService) CreateBook(ctx context.Context, libraryID, callerID uuid.U
 			return nil, err
 		}
 	}
+
+	if req.Edition != nil {
+		isbn := req.Edition.ISBN13
+		if isbn == "" {
+			isbn = req.Edition.ISBN10
+		}
+		existing, err := s.findExistingEdition(ctx, isbn, req.Edition.Identifiers)
+		if err != nil {
+			// Not knowing whether the edition exists is not the same as it not
+			// existing: carrying on would create the duplicate this check is for.
+			return nil, err
+		}
+		if existing != nil {
+			return s.addCopyOfExisting(ctx, libraryID, callerID, req, existing)
+		}
+	}
+
+	// Named contributors are resolved only once the book is known to be new,
+	// so a rescan does not leave a contributor row nobody is credited on.
 	if len(req.NamedContributors) > 0 {
 		resolved, err := s.resolveNamedContributors(ctx, req.NamedContributors, len(req.Contributors))
 		if err != nil {
 			return nil, err
 		}
 		req.Contributors = append(req.Contributors, resolved...)
-	}
-
-	// If an ISBN or other identifier is provided and already exists globally
-	// (in any library or floating), we reuse the existing book + edition and bump the copy count
-	// for *this* library via the junction. If this library didn't already
-	// hold the book, a copy gets recorded too.
-	if req.Edition != nil {
-		isbn := req.Edition.ISBN13
-		if isbn == "" {
-			isbn = req.Edition.ISBN10
-		}
-		existing := s.findExistingEdition(ctx, isbn, req.Edition.Identifiers)
-		if existing != nil {
-			tx, txErr := s.pool.Begin(ctx)
-			if txErr != nil {
-				return nil, fmt.Errorf("beginning transaction: %w", txErr)
-			}
-			defer tx.Rollback(ctx)
-			if err := s.libraryBooks.AddBookToLibrary(ctx, tx, libraryID, existing.BookID, &callerID); err != nil {
-				return nil, err
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return nil, fmt.Errorf("committing transaction: %w", err)
-			}
-			if incrErr := s.editions.IncrementCopyCount(ctx, libraryID, existing.ID); incrErr != nil {
-				return nil, fmt.Errorf("incrementing copy count: %w", incrErr)
-			}
-			if req.LocationID != nil {
-				if err := s.locations.PlaceNewestCopy(ctx, nil, libraryID, existing.ID, *req.LocationID); err != nil {
-					return nil, err
-				}
-			}
-			// The lookup that found it is as good for the existing edition,
-			// and fills in answers for editions added before they were kept.
-			s.saveLookupAnswers(ctx, existing.ID, req.Edition)
-			return s.books.FindByID(ctx, existing.BookID, callerID, libraryID)
-		}
 	}
 
 	bookID := uuid.New()
@@ -217,7 +209,7 @@ func (s *BookService) CreateBook(ctx context.Context, libraryID, callerID uuid.U
 		return nil, err
 	}
 
-	if err := s.libraryBooks.AddBookToLibrary(ctx, tx, libraryID, bookID, &callerID); err != nil {
+	if _, err := s.libraryBooks.AddBookToLibrary(ctx, tx, libraryID, bookID, &callerID); err != nil {
 		return nil, err
 	}
 
@@ -266,14 +258,67 @@ func (s *BookService) CreateBook(ctx context.Context, libraryID, callerID uuid.U
 		}
 	}
 
+	book, err := s.books.FindByIDInTx(ctx, tx, bookID, callerID, libraryID)
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("committing transaction: %w", err)
 	}
 	if newEditionID != uuid.Nil {
 		s.saveLookupAnswers(ctx, newEditionID, req.Edition)
 	}
+	return &CreateBookResult{Book: book, IgnoredFields: make([]string, 0)}, nil
+}
 
-	return s.books.FindByID(ctx, bookID, callerID, libraryID)
+// addCopyOfExisting is CreateBook for a request whose edition already exists:
+// it assigns the edition to an editionless copy or inserts one new copy.
+func (s *BookService) addCopyOfExisting(ctx context.Context, libraryID, callerID uuid.UUID, req BookRequest, existing *models.BookEdition) (*CreateBookResult, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if err := s.libraryBooks.LockBookForCopy(ctx, tx, existing.BookID); err != nil {
+		return nil, err
+	}
+	existing, err = s.editions.LockEditionForCopy(ctx, tx, existing.BookID, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	alreadyHeld, adopted, err := s.libraryBooks.AddOrAdoptEditionCopy(ctx, tx, libraryID, existing.BookID, existing.ID, callerID, req.LocationID)
+	if err != nil {
+		return nil, err
+	}
+	// Build the full response before committing so a failed read/comparison
+	// rolls back the holding, including any edition assignment or shelf move.
+	book, err := s.books.FindByIDInTx(ctx, tx, existing.BookID, callerID, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	var idErr error
+	ignored := unappliedFields(req, book, existing, func(id models.EditionIdentifierInput) bool {
+		e, err := s.editions.FindByIdentifierInTx(ctx, tx, id.Scheme, id.Value)
+		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+			idErr = err
+		}
+		return err == nil && e.ID == existing.ID
+	})
+	if idErr != nil {
+		return nil, fmt.Errorf("comparing identifiers: %w", idErr)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
+	// Provider answers are a best-effort cache, not a reason to fail the add.
+	s.saveLookupAnswers(ctx, existing.ID, req.Edition)
+	return &CreateBookResult{
+		Book:                   book,
+		MatchedExisting:        true,
+		AlreadyInLibrary:       alreadyHeld,
+		AdoptedEditionlessCopy: adopted,
+		IgnoredFields:          ignored,
+	}, nil
 }
 
 // resolveNamedContributors finds each person by exact name (case aside), or
@@ -324,18 +369,31 @@ func (s *BookService) resolveNamedContributors(ctx context.Context, named []Name
 // findExistingEdition returns the edition a new book should reuse: the one
 // with this ISBN, else the one already holding any of the given identifiers,
 // so a comic scanned into a second library by its UPC isn't added twice.
-func (s *BookService) findExistingEdition(ctx context.Context, isbn string, ids []models.EditionIdentifierInput) *models.BookEdition {
+// It returns nil, nil when there is none, and an error only when the lookup
+// itself failed.
+func (s *BookService) findExistingEdition(ctx context.Context, isbn string, ids []models.EditionIdentifierInput) (*models.BookEdition, error) {
 	if isbn != "" {
-		if e, err := s.editions.FindByISBN(ctx, isbn); err == nil {
-			return e
+		e, err := s.editions.FindByISBN(ctx, isbn)
+		if err == nil {
+			return e, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("looking for an existing edition: %w", err)
 		}
 	}
 	for _, id := range ids {
-		if e, err := s.editions.FindByIdentifier(ctx, id.Scheme, id.Value); err == nil {
-			return e
+		if strings.TrimSpace(id.Value) == "" {
+			continue
+		}
+		e, err := s.editions.FindByIdentifier(ctx, id.Scheme, id.Value)
+		if err == nil {
+			return e, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, fmt.Errorf("looking for an existing edition: %w", err)
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // GetBook returns one book with caller-scoped fields hydrated. callerID
@@ -447,17 +505,18 @@ func (s *BookService) DeleteBook(ctx context.Context, id uuid.UUID) error {
 	return s.books.Delete(ctx, id)
 }
 
-// AddBookToLibrary attaches an existing book to a library via the
-// library by recording a copy. Idempotent: re-adding a book already in the
-// library is a no-op.
+// AddBookToLibrary attaches an existing book to a library by recording a
+// copy. Idempotent: re-adding a book already in the library adds nothing and
+// reports alreadyHeld. An unknown book is repository.ErrNotFound.
 //
 // Remove-on-action: when the caller just added a book, any `buy`
 // suggestion they had pointing at that book has served its purpose and
 // gets deleted. Scoped to addedBy when present — otherwise we can't
 // attribute the action to a user, and we leave suggestions alone.
-func (s *BookService) AddBookToLibrary(ctx context.Context, libraryID, bookID uuid.UUID, addedBy *uuid.UUID) error {
-	if err := s.libraryBooks.AddBookToLibrary(ctx, nil, libraryID, bookID, addedBy); err != nil {
-		return err
+func (s *BookService) AddBookToLibrary(ctx context.Context, libraryID, bookID uuid.UUID, addedBy *uuid.UUID) (alreadyHeld bool, err error) {
+	added, err := s.libraryBooks.AddBookToLibrary(ctx, nil, libraryID, bookID, addedBy)
+	if err != nil {
+		return false, err
 	}
 	if addedBy != nil && s.suggestions != nil {
 		if _, derr := s.suggestions.DeleteForActionTaken(ctx, *addedBy, bookID, "buy"); derr != nil {
@@ -465,7 +524,7 @@ func (s *BookService) AddBookToLibrary(ctx context.Context, libraryID, bookID uu
 				"user_id", *addedBy, "book_id", bookID, "error", derr)
 		}
 	}
-	return nil
+	return !added, nil
 }
 
 // RemoveBookFromLibrary retires this library's copies of
@@ -661,45 +720,18 @@ func (s *BookService) GetBookCoverPath(ctx context.Context, bookID uuid.UUID) (f
 }
 
 // FetchCoverFromURL downloads a cover image from url, stores it on disk,
-// and replaces any existing cover for the book.
+// and replaces any existing cover for the book. A failure the remote host
+// causes is ErrUpstreamHTTP or one of the ErrCover sentinels in cover_fetch.go.
 func (s *BookService) FetchCoverFromURL(ctx context.Context, bookID, callerID uuid.UUID, sourceURL string) error {
 	slog.Debug("fetching cover", "url", sourceURL, "book_id", bookID)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
+	data, mime, err := s.downloadCover(ctx, sourceURL)
 	if err != nil {
-		return fmt.Errorf("building cover request: %w", err)
+		slog.Warn("cover fetch failed", "url", sourceURL, "book_id", bookID, "error", err)
+		return err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Librarium/1.0)")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("downloading cover: %w", err)
-	}
-	defer resp.Body.Close()
-
-	slog.Debug("cover fetch response",
-		"url", sourceURL,
-		"status", resp.StatusCode,
-		"content_type", resp.Header.Get("Content-Type"),
-		"content_length", resp.Header.Get("Content-Length"),
-	)
-
-	if resp.StatusCode >= 400 {
-		slog.Warn("cover fetch failed", "url", sourceURL, "status", resp.StatusCode, "book_id", bookID)
-		return ErrUpstreamHTTP{StatusCode: resp.StatusCode}
-	}
-
-	mime := resp.Header.Get("Content-Type")
-	if idx := strings.Index(mime, ";"); idx >= 0 {
-		mime = strings.TrimSpace(mime[:idx])
-	}
-	if mime == "" || !strings.HasPrefix(mime, "image/") {
-		mime = "image/jpeg"
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20)) // 10 MB cap
-	if err != nil {
-		return fmt.Errorf("reading cover body: %w", err)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	slog.Debug("cover fetched", "url", sourceURL, "bytes", len(data), "mime", mime, "book_id", bookID)

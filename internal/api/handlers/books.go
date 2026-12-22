@@ -241,6 +241,9 @@ func parseListBooksOpts(r *http.Request) (repository.ListBooksOpts, string, erro
 	}
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+	// Resolve the defaults here so the response can echo the page and size the
+	// query really used. The repository applies the same rule again as a guard.
+	page, perPage = repository.NormalizePaging(page, perPage)
 	sort := r.URL.Query().Get("sort")
 	sortDir := r.URL.Query().Get("sort_dir")
 	letter := r.URL.Query().Get("letter")
@@ -355,7 +358,7 @@ func (h *BookHandler) ListBooks(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"items":    items,
 		"total":    total,
-		"page":     max(opts.Page, 1),
+		"page":     opts.Page,
 		"per_page": opts.PerPage,
 	}
 	// "Did you mean…" — when the literal query found nothing, run a
@@ -373,13 +376,18 @@ func (h *BookHandler) ListBooks(w http.ResponseWriter, r *http.Request) {
 //
 // @Summary     Create a book
 // @Description Adds a new book to the library. A contributor can be given by name instead of contributor_id; the server uses the person with exactly that name, or creates them. location_id files the copy this adds on a shelf in the same library (400 for a place in another library); it needs an edition.
+// @Description
+// @Description When edition.isbn_13, edition.isbn_10 or one of edition.identifiers already belongs to an edition anywhere on this server (in any library, or on a book no library holds), no book is created. The server answers 200 instead of 201 with matched_existing true. It assigns the edition to the oldest live editionless copy in this library if one exists (adopted_editionless_copy true), or inserts one copy of the edition otherwise. already_in_library says whether this library held the book before the request. A supplied location_id applies to the specific copy assigned or inserted.
+// @Description
+// @Description A match writes nothing from the request to the existing book or edition, because they may be shared with other libraries. Instead ignored_fields lists each supplied field the existing record does not already hold: title, subtitle, description, media_type_id, contributors, tag_ids, genre_ids, and edition.<name> for edition fields (edition.acquired_at is always listed when sent, since a match does not set the date). Empty fields and fields that match what is stored are not listed. To apply them, update the book, edition or copy afterwards. A new book is answered 201 with matched_existing, already_in_library and adopted_editionless_copy false and an empty ignored_fields.
 // @Tags        books
 // @Accept      json
 // @Produce     json
 // @Security    BearerAuth
 // @Param       library_id  path      string  true  "Library UUID"
 // @Param       body        body      object{title=string,subtitle=string,media_type_id=string,description=string,contributors=[]object{contributor_id=string,name=string,role=string,display_order=integer},tag_ids=[]string,genre_ids=[]string,edition=object,location_id=string}  true  "Book details"
-// @Success     201  {object}  github_com_fireball1725_librarium-api_internal_api_responses.BookResponse
+// @Success     201  {object}  github_com_fireball1725_librarium-api_internal_api_responses.CreateBookResponse  "A new book"
+// @Success     200  {object}  github_com_fireball1725_librarium-api_internal_api_responses.CreateBookResponse  "A copy of an existing edition; see matched_existing"
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
 // @Failure     409  {object}  object{error=string}
@@ -398,7 +406,7 @@ func (h *BookHandler) CreateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	book, err := h.svc.CreateBook(r.Context(), libraryID, claims.UserID, *req)
+	res, err := h.svc.CreateBook(r.Context(), libraryID, claims.UserID, *req)
 	if respondIdentifierError(w, err) {
 		return
 	}
@@ -410,7 +418,26 @@ func (h *BookHandler) CreateBook(w http.ResponseWriter, r *http.Request) {
 		respond.ServerError(w, r, err)
 		return
 	}
-	respond.JSON(w, http.StatusCreated, bookBody(book))
+	status, body := createBookBody(res)
+	respond.JSON(w, status, body)
+}
+
+// createBookBody is the create response: the book, and whether it was made or
+// matched. 201 only when a book was created; a match created none.
+func createBookBody(res *service.CreateBookResult) (int, map[string]any) {
+	body := bookBody(res.Book)
+	ignored := res.IgnoredFields
+	if ignored == nil {
+		ignored = make([]string, 0)
+	}
+	body["matched_existing"] = res.MatchedExisting
+	body["already_in_library"] = res.AlreadyInLibrary
+	body["adopted_editionless_copy"] = res.AdoptedEditionlessCopy
+	body["ignored_fields"] = ignored
+	if res.MatchedExisting {
+		return http.StatusOK, body
+	}
+	return http.StatusCreated, body
 }
 
 // GetBook godoc
@@ -670,11 +697,17 @@ func (h *BookHandler) AdminDeleteBook(w http.ResponseWriter, r *http.Request) {
 // @Description Records a copy in this library. Idempotent. Used by
 // @Description the suggestions-as-books "Add to library" CTA and any other
 // @Description flow that wants to attach a floating book to a real library.
+// @Description Answers 204 when the book was added. When the library already
+// @Description holds the book nothing is added and the answer is 200 with
+// @Description already_in_library true, the same flag a create that matched an
+// @Description existing edition carries. An unknown book_id is 404.
 // @Tags        books
+// @Produce     json
 // @Security    BearerAuth
 // @Param       library_id  path  string  true  "Library UUID"
 // @Param       book_id     path  string  true  "Book UUID"
-// @Success     204
+// @Success     204  "Added"
+// @Success     200  {object}  github_com_fireball1725_librarium-api_internal_api_responses.AddBookToLibraryResponse  "Already in this library; nothing added"
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
 // @Failure     404  {object}  object{error=string}
@@ -695,8 +728,21 @@ func (h *BookHandler) AddBookToLibrary(w http.ResponseWriter, r *http.Request) {
 		id := claims.UserID
 		callerID = &id
 	}
-	if err := h.svc.AddBookToLibrary(r.Context(), libraryID, bookID, callerID); err != nil {
+	alreadyHeld, err := h.svc.AddBookToLibrary(r.Context(), libraryID, bookID, callerID)
+	if errors.Is(err, repository.ErrNotFound) {
+		respond.Error(w, http.StatusNotFound, "book not found")
+		return
+	}
+	if err != nil {
 		respond.ServerError(w, r, err)
+		return
+	}
+	if alreadyHeld {
+		respond.JSON(w, http.StatusOK, map[string]any{
+			"book_id":            bookID,
+			"library_id":         libraryID,
+			"already_in_library": true,
+		})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

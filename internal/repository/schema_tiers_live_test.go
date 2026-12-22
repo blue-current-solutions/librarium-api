@@ -2661,8 +2661,9 @@ func TestOwningAnOmnibusOwnsWhatIsInsideIt(t *testing.T) {
 //
 // A three-in-one sits at volume one and reads as a second volume one beside the
 // single, so a 56-volume run held complete plus one omnibus reports 57 books.
-// The contained rows carry their own positions, so the span is derivable and a
-// stored column would only be a copy that can disagree with them.
+// When the contained rows exist they carry their own positions, so the span is
+// derived from them; an omnibus whose volumes are not records stores its end
+// instead (see TestAStoredSpanCoversTheVolumesItPrints).
 func TestAContainerSpansThePositionsItHolds(t *testing.T) {
 	pool, ctx := tiersPool(t)
 	series := NewSeriesRepo(pool)

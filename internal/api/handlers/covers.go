@@ -4,10 +4,12 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/fireball1725/librarium-api/internal/api/middleware"
 	"github.com/fireball1725/librarium-api/internal/api/respond"
@@ -64,7 +66,8 @@ func (h *BookHandler) ServeBookCover(w http.ResponseWriter, r *http.Request) {
 // @Success     204
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
-// @Failure     502  {object}  object{error=string}
+// @Failure     502  {object}  object{error=string}  "Cover host unreachable, returned an error, or sent something other than an image"
+// @Failure     504  {object}  object{error=string}  "Cover host took too long to respond"
 // @Router      /libraries/{library_id}/books/{book_id}/cover/fetch [post]
 func (h *BookHandler) FetchBookCover(w http.ResponseWriter, r *http.Request) {
 	bookID, err := uuid.Parse(r.PathValue("book_id"))
@@ -83,19 +86,48 @@ func (h *BookHandler) FetchBookCover(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.svc.FetchCoverFromURL(r.Context(), bookID, claims.UserID, body.URL); err != nil {
-		var upstream service.ErrUpstreamHTTP
-		if errors.As(err, &upstream) {
-			msg := fmt.Sprintf("cover provider returned %d", upstream.StatusCode)
-			if upstream.StatusCode == http.StatusTooManyRequests {
-				msg = "cover provider is rate-limiting requests, try again later"
-			}
-			respond.Error(w, http.StatusBadGateway, msg)
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			return // The caller has gone away; there is no response to write.
+		}
+		if status, msg, ok := coverFetchError(err, body.URL); ok {
+			respond.Error(w, status, msg)
 			return
 		}
 		respond.ServerError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// coverFetchError maps a cover download failure the remote host caused to a
+// status and a message the user can act on. ok is false for anything else,
+// which stays a 500: a DNS miss used to land there too and read as a bug in
+// Librarium rather than a bad URL.
+func coverFetchError(err error, rawURL string) (status int, msg string, ok bool) {
+	host := rawURL
+	if u, perr := url.Parse(rawURL); perr == nil && u.Hostname() != "" {
+		host = u.Hostname()
+	}
+
+	var upstream service.ErrUpstreamHTTP
+	switch {
+	case errors.As(err, &upstream):
+		if upstream.StatusCode == http.StatusTooManyRequests {
+			return http.StatusBadGateway, "cover provider is rate-limiting requests, try again later", true
+		}
+		return http.StatusBadGateway, fmt.Sprintf("cover provider returned %d", upstream.StatusCode), true
+	case errors.Is(err, service.ErrCoverURLInvalid):
+		return http.StatusBadRequest, "url must be an http or https URL", true
+	case errors.Is(err, service.ErrCoverUnreachable):
+		return http.StatusBadGateway, fmt.Sprintf("couldn't reach cover host %s", host), true
+	case errors.Is(err, service.ErrCoverTimeout):
+		return http.StatusGatewayTimeout, fmt.Sprintf("cover host %s took too long to respond", host), true
+	case errors.Is(err, service.ErrCoverNotImage):
+		return http.StatusBadGateway, fmt.Sprintf("%s did not return an image", host), true
+	case errors.Is(err, service.ErrCoverTooLarge):
+		return http.StatusBadGateway, "cover image is larger than 10 MB", true
+	}
+	return 0, "", false
 }
 
 // UploadBookCover godoc

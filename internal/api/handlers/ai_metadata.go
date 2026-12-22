@@ -188,16 +188,15 @@ type acceptRequest struct {
 	// For series_arcs proposals — zero-based indices into the proposed arcs
 	// array. Empty slice means "accept every proposed arc".
 	ArcIndices []int `json:"arc_indices,omitempty"`
-	// AssignBooks: when accepting arcs, also assign existing series books
-	// whose position falls within each arc's vol_start / vol_end range.
-	// Defaults to true when omitted (server-side via *bool).
+	// Opt in to filing existing Unsorted books (including previously cleared
+	// ones) into a newly accepted arc, if exactly one arc covers the position.
 	AssignBooks *bool `json:"assign_books,omitempty"`
 }
 
 // AcceptProposal godoc
 //
 // @Summary     Apply an AI suggestion proposal
-// @Description Writes accepted fields / arcs onto the target series. Body lets the user partially accept (`fields` / `arc_indices`); empty body accepts everything. Arc proposals are destructive — accepting deletes every existing arc on the series and replaces it with the proposed arcs (book→arc assignments are cleared via ON DELETE SET NULL and re-derived from each new arc's volume range, unless `assign_books=false`).
+// @Description Writes accepted fields / arcs onto the target series. Body lets the user partially accept (`fields` / `arc_indices`); empty body accepts everything. Arc proposals add new arcs without replacing existing arcs or assignments. Set `assign_books=true` to file existing Unsorted books, including previously cleared books, where exactly one arc covers the position and that arc was just added.
 // @Tags        series,ai
 // @Accept      json
 // @Produce     json
@@ -507,76 +506,19 @@ func (h *AIMetadataHandler) applySeriesArcs(r *http.Request, prop *models.AIMeta
 	if err := json.Unmarshal(prop.Payload, &p); err != nil {
 		return err
 	}
-	if len(p.Arcs) == 0 {
-		return nil
-	}
-	wanted := map[int]bool{}
-	for _, idx := range req.ArcIndices {
-		wanted[idx] = true
-	}
-	acceptAll := len(req.ArcIndices) == 0
-	assignBooks := req.AssignBooks == nil || *req.AssignBooks
-
-	// Destructive replace: delete every existing arc for this series first.
-	// `book_series.arc_id` has ON DELETE SET NULL, so any prior book→arc
-	// assignments are cleared automatically; we re-derive them below from
-	// the new arcs' volume ranges. The UI confirms with the user before
-	// firing this when arcs already exist.
-	existing, err := h.arcs.List(r.Context(), prop.TargetID)
-	if err != nil {
-		return err
-	}
-	for _, a := range existing {
-		if err := h.arcs.Delete(r.Context(), a.ID); err != nil {
-			return err
+	selected := make([]models.ProposedArc, 0, len(p.Arcs))
+	if len(req.ArcIndices) == 0 {
+		selected = p.Arcs
+	} else {
+		wanted := make(map[int]bool, len(req.ArcIndices))
+		for _, i := range req.ArcIndices {
+			wanted[i] = true
 		}
-	}
-
-	for i, arc := range p.Arcs {
-		if !acceptAll && !wanted[i] {
-			continue
-		}
-		var volStart, volEnd *float64
-		if arc.VolStart != nil {
-			v := float64(*arc.VolStart)
-			volStart = &v
-		}
-		if arc.VolEnd != nil {
-			v := float64(*arc.VolEnd)
-			volEnd = &v
-		}
-		created, err := h.arcs.Create(r.Context(), uuid.New(), prop.TargetID, arc.Name, "", float64(arc.Position), volStart, volEnd)
-		if err != nil {
-			return err
-		}
-		if assignBooks && arc.VolStart != nil && arc.VolEnd != nil {
-			if err := h.assignBooksInRange(r, prop.TargetID, created.ID, *arc.VolStart, *arc.VolEnd); err != nil {
-				return err
+		for i, arc := range p.Arcs {
+			if wanted[i] {
+				selected = append(selected, arc)
 			}
 		}
 	}
-	return nil
-}
-
-// assignBooksInRange links every book in the series whose volume position is
-// within [start, end] to the given arc, only when the book is currently
-// unassigned. Won't override a manual assignment the user has already made.
-func (h *AIMetadataHandler) assignBooksInRange(r *http.Request, seriesID, arcID uuid.UUID, start, end int) error {
-	entries, err := h.series.ListBooks(r.Context(), seriesID, uuid.Nil)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.ArcID != nil {
-			continue // don't override
-		}
-		pos := int(e.Position)
-		if pos < start || pos > end {
-			continue
-		}
-		if err := h.arcs.SetBookArc(r.Context(), seriesID, e.BookID, &arcID); err != nil {
-			return err
-		}
-	}
-	return nil
+	return h.arcs.ApplyProposal(r.Context(), prop.TargetID, selected, req.AssignBooks != nil && *req.AssignBooks)
 }

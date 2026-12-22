@@ -460,19 +460,31 @@ func (s *ProviderService) SetProviderOrder(ctx context.Context, order []string) 
 
 // SearchSeries queries all enabled SeriesSearch providers.
 func (s *ProviderService) SearchSeries(ctx context.Context, query string) []providers.SeriesResult {
-	return s.registry.SearchSeries(ctx, query)
+	results, _ := s.SearchSeriesReport(ctx, query)
+	return results
+}
+
+// SearchSeriesReport is SearchSeries plus what happened to each provider.
+func (s *ProviderService) SearchSeriesReport(ctx context.Context, query string) ([]providers.SeriesResult, []providers.ProviderStatus) {
+	return s.registry.SearchSeriesReport(ctx, query)
 }
 
 // SearchBooks queries all enabled BookSearch providers, then ranks and deduplicates
 // results according to the configured provider priority order.
 func (s *ProviderService) SearchBooks(ctx context.Context, query string) []*providers.BookResult {
-	results := s.registry.SearchBooks(ctx, query)
+	results, _ := s.SearchBooksReport(ctx, query)
+	return results
+}
+
+// SearchBooksReport is SearchBooks plus what happened to each provider.
+func (s *ProviderService) SearchBooksReport(ctx context.Context, query string) ([]*providers.BookResult, []providers.ProviderStatus) {
+	results, statuses := s.registry.SearchBooksReport(ctx, query)
 	if len(results) == 0 {
-		return results
+		return results, statuses
 	}
 
 	order, _ := s.GetProviderOrder(ctx)
-	return rankAndDeduplicateBooks(results, order)
+	return rankAndDeduplicateBooks(results, order), statuses
 }
 
 // rankAndDeduplicateBooks sorts results by provider priority order and removes

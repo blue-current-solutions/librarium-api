@@ -106,21 +106,47 @@ func (r *SeriesArcRepo) Delete(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// SetBookArc assigns or unassigns a book within a series to/from an arc. Pass
-// arcID = nil to clear the assignment. Returns ErrNotFound when the (series,
-// book) pair is not in book_series.
-func (r *SeriesArcRepo) SetBookArc(ctx context.Context, seriesID, bookID uuid.UUID, arcID *uuid.UUID) error {
-	result, err := r.db.Exec(ctx,
-		`UPDATE book_series SET arc_id = $3 WHERE series_id = $1 AND book_id = $2`,
-		seriesID, bookID, arcID,
-	)
-	if err != nil {
-		return fmt.Errorf("setting book arc: %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+// uniqueArcSQL returns an arc only when exactly one bounded range covers the
+// membership's (stored) start position. An overlapping range is ambiguous.
+func uniqueArcSQL(seriesID, position string) string {
+	return `(SELECT (array_agg(a.id))[1] FROM series_arcs a
+		WHERE a.series_id = ` + seriesID + ` AND ` + position + ` BETWEEN a.vol_start AND a.vol_end
+		HAVING COUNT(*) = 1)`
+}
+
+// ApplyProposal adds the selected arcs, retaining existing same-name arcs and
+// their assignments. Assigning existing unsorted books is a separate opt-in:
+// we cannot tell whether a previously NULL arc_id was set deliberately.
+func (r *SeriesArcRepo) ApplyProposal(ctx context.Context, seriesID uuid.UUID, arcs []models.ProposedArc, assignBooks bool) error {
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		added := make([]uuid.UUID, 0, len(arcs))
+		for _, arc := range arcs {
+			id := uuid.New()
+			result, err := tx.Exec(ctx, `INSERT INTO series_arcs (id, series_id, name, position, vol_start, vol_end)
+				VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (series_id, name) DO NOTHING`,
+				id, seriesID, arc.Name, arc.Position, arc.VolStart, arc.VolEnd)
+			if err != nil {
+				return fmt.Errorf("inserting proposed series arc: %w", err)
+			}
+			if result.RowsAffected() != 0 {
+				added = append(added, id)
+			}
+		}
+		if !assignBooks || len(added) == 0 {
+			return nil
+		}
+		// Evaluate uniqueness against ALL arcs, including previous arcs and
+		// every accepted proposal, before filtering to newly added targets.
+		_, err := tx.Exec(ctx, `UPDATE book_series bs SET arc_id = candidate.arc_id
+			FROM (SELECT u.book_id, `+uniqueArcSQL("u.series_id", "u.position")+` AS arc_id
+			      FROM book_series u WHERE u.series_id = $1 AND u.arc_id IS NULL) candidate
+			WHERE bs.series_id = $1 AND bs.book_id = candidate.book_id
+			  AND bs.arc_id IS NULL AND candidate.arc_id = ANY($2)`, seriesID, added)
+		if err != nil {
+			return fmt.Errorf("assigning books to proposed series arcs: %w", err)
+		}
+		return nil
+	})
 }
 
 func scanSeriesArc(s scanner) (*models.SeriesArc, error) {

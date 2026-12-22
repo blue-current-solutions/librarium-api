@@ -112,25 +112,9 @@ func (s *SeriesService) ListSeriesBooks(ctx context.Context, seriesID, callerID 
 	return s.series.ListBooks(ctx, seriesID, callerID)
 }
 
-// UpsertSeriesBook places a book at a given position within the series. If
-// arcID is non-nil it also assigns the book to that arc (or unassigns when
-// arcID points at a zero UUID — see handler decoding).
-func (s *SeriesService) UpsertSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, arcID *uuid.UUID) error {
-	if err := s.series.UpsertBook(ctx, seriesID, bookID, position); err != nil {
-		return err
-	}
-	if arcID != nil {
-		// Caller wants to set or clear the arc explicitly. A zero UUID means
-		// "clear"; otherwise it's the target arc.
-		var target *uuid.UUID
-		if *arcID != uuid.Nil {
-			target = arcID
-		}
-		if err := s.arcs.SetBookArc(ctx, seriesID, bookID, target); err != nil {
-			return err
-		}
-	}
-	return nil
+// UpsertSeriesBook places a book and optionally overrides its span end and arc.
+func (s *SeriesService) UpsertSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID, position float64, end repository.SpanEnd, arcID *uuid.UUID) error {
+	return s.series.UpsertBook(ctx, seriesID, bookID, position, end, arcID)
 }
 
 func (s *SeriesService) RemoveSeriesBook(ctx context.Context, seriesID, bookID uuid.UUID) error {
@@ -230,7 +214,7 @@ type SeriesMatchApply struct {
 func (s *SeriesService) ApplyMatches(ctx context.Context, seriesID uuid.UUID, matches []SeriesMatchApply) (int, error) {
 	n := 0
 	for _, m := range matches {
-		if err := s.series.UpsertBook(ctx, seriesID, m.BookID, m.Position); err != nil {
+		if err := s.series.UpsertBook(ctx, seriesID, m.BookID, m.Position, repository.SpanEnd{}, nil); err != nil {
 			return n, fmt.Errorf("applying match (book=%s, pos=%g): %w", m.BookID, m.Position, err)
 		}
 		n++
@@ -347,7 +331,7 @@ func (s *SeriesService) BulkCreateSeries(ctx context.Context, libraryID, callerI
 			return out, fmt.Errorf("creating series %q: %w", item.Name, err)
 		}
 		for _, b := range item.Books {
-			if err := s.series.UpsertBook(ctx, ser.ID, b.BookID, b.Position); err != nil {
+			if err := s.series.UpsertBook(ctx, ser.ID, b.BookID, b.Position, repository.SpanEnd{}, nil); err != nil {
 				return out, fmt.Errorf("adding book %s to series %q: %w", b.BookID, item.Name, err)
 			}
 		}
