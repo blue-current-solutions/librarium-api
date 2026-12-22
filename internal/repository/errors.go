@@ -6,7 +6,8 @@ package repository
 import "errors"
 
 var (
-	ErrNotFound  = errors.New("not found")
-	ErrDuplicate = errors.New("already exists")
-	ErrInUse     = errors.New("in use")
+	ErrNotFound           = errors.New("not found")
+	ErrDuplicate          = errors.New("already exists")
+	ErrInUse              = errors.New("in use")
+	ErrBookHasStoredMedia = errors.New("book has attached stored media")
 )

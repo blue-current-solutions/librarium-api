@@ -24,7 +24,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Permanently deletes a book that no library holds. Copies already\nremoved from a library are purged with it, along with their\nloans and photos, and editions, user interactions and other\nreferences to the book go too. Returns 409 if any library still\nholds a copy: remove the book from each library first.",
+                "description": "Permanently deletes a book only if no library still holds a copy\nand it has no attached stored media (covers, copy photos, or\nedition files, including ebooks and audiobooks). Either blocker\nreturns 409 without purging any rows. On success, removed copies\nand their loans are purged with the book. No files are deleted.",
                 "tags": [
                     "admin"
                 ],
