@@ -6713,7 +6713,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Adds a new book to the library. A contributor can be given by name instead of contributor_id; the server uses the person with exactly that name, or creates them. location_id files the copy this adds on a shelf in the same library (400 for a place in another library); it needs an edition.",
+                "description": "Adds a new book to the library. A contributor can be given by name instead of contributor_id; the server uses the person with exactly that name, or creates them. location_id files the copy this adds on a shelf in the same library (400 for a place in another library); it needs an edition.\n\nWhen edition.isbn_13, edition.isbn_10 or one of edition.identifiers already belongs to an edition anywhere on this server (in any library, or on a book no library holds), no book is created. The server answers 200 instead of 201 with matched_existing true. It assigns the edition to the oldest live editionless copy in this library if one exists (adopted_editionless_copy true), or inserts one copy of the edition otherwise. already_in_library says whether this library held the book before the request. A supplied location_id applies to the specific copy assigned or inserted.\n\nA match writes nothing from the request to the existing book or edition, because they may be shared with other libraries. Instead ignored_fields lists each supplied field the existing record does not already hold: title, subtitle, description, media_type_id, contributors, tag_ids, genre_ids, and edition.\u003cname\u003e for edition fields (edition.acquired_at is always listed when sent, since a match does not set the date). Empty fields and fields that match what is stored are not listed. To apply them, update the book, edition or copy afterwards. A new book is answered 201 with matched_existing, already_in_library and adopted_editionless_copy false and an empty ignored_fields.",
                 "consumes": [
                     "application/json"
                 ],
@@ -6795,10 +6795,16 @@
                     }
                 ],
                 "responses": {
-                    "201": {
-                        "description": "Created",
+                    "200": {
+                        "description": "A copy of an existing edition; see matched_existing",
                         "schema": {
-                            "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.BookResponse"
+                            "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.CreateBookResponse"
+                        }
+                    },
+                    "201": {
+                        "description": "A new book",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.CreateBookResponse"
                         }
                     },
                     "400": {
@@ -7394,7 +7400,10 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Records a copy in this library. Idempotent. Used by\nthe suggestions-as-books \"Add to library\" CTA and any other\nflow that wants to attach a floating book to a real library.",
+                "description": "Records a copy in this library. Idempotent. Used by\nthe suggestions-as-books \"Add to library\" CTA and any other\nflow that wants to attach a floating book to a real library.\nAnswers 204 when the book was added. When the library already\nholds the book nothing is added and the answer is 200 with\nalready_in_library true, the same flag a create that matched an\nexisting edition carries. An unknown book_id is 404.",
+                "produces": [
+                    "application/json"
+                ],
                 "tags": [
                     "books"
                 ],
@@ -7416,8 +7425,14 @@
                     }
                 ],
                 "responses": {
+                    "200": {
+                        "description": "Already in this library; nothing added",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.AddBookToLibraryResponse"
+                        }
+                    },
                     "204": {
-                        "description": "No Content"
+                        "description": "Added"
                     },
                     "400": {
                         "description": "Bad Request",
@@ -17431,6 +17446,20 @@
         }
     },
     "definitions": {
+        "github_com_fireball1725_librarium-api_internal_api_responses.AddBookToLibraryResponse": {
+            "type": "object",
+            "properties": {
+                "already_in_library": {
+                    "type": "boolean"
+                },
+                "book_id": {
+                    "type": "string"
+                },
+                "library_id": {
+                    "type": "string"
+                }
+            }
+        },
         "github_com_fireball1725_librarium-api_internal_api_responses.BookResponse": {
             "type": "object",
             "properties": {
@@ -17556,6 +17585,125 @@
                 },
                 "role": {
                     "type": "string"
+                }
+            }
+        },
+        "github_com_fireball1725_librarium-api_internal_api_responses.CreateBookResponse": {
+            "type": "object",
+            "properties": {
+                "active_loan_count": {
+                    "description": "ActiveLoanCount is the number of active (not yet returned) loans for\nthis book — scoped to the library when the read is library-scoped,\nglobal otherwise. Always populated.",
+                    "type": "integer"
+                },
+                "active_loans": {
+                    "description": "ActiveLoans is the full list of active loans for this book. Only\npopulated by single-book reads (GetBook); list endpoints omit it to\nkeep payloads lean — use active_loan_count there for the badge.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.LoanResponse"
+                    }
+                },
+                "added_by": {
+                    "type": "string"
+                },
+                "adopted_editionless_copy": {
+                    "description": "AdoptedEditionlessCopy is true when a match assigned the edition to an\nexisting copy rather than inserting another copy.",
+                    "type": "boolean"
+                },
+                "already_in_library": {
+                    "description": "AlreadyInLibrary is true when this library held the matched book before\nthe request.",
+                    "type": "boolean"
+                },
+                "contributors": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.ContributorRef"
+                    }
+                },
+                "cover_url": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "description": {
+                    "type": "string"
+                },
+                "genres": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.GenreRef"
+                    }
+                },
+                "id": {
+                    "type": "string"
+                },
+                "ignored_fields": {
+                    "description": "IgnoredFields names each supplied field the existing record does not\nhold, since a match writes nothing to the existing book or edition.\nRequest JSON names; edition fields are \"edition.\u003cname\u003e\". Always an array.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "language": {
+                    "type": "string"
+                },
+                "library_id": {
+                    "type": "string"
+                },
+                "matched_existing": {
+                    "description": "MatchedExisting is true when the request matched an edition already in\nthe database and recorded a copy of it instead of creating a book.",
+                    "type": "boolean"
+                },
+                "media_type": {
+                    "type": "string"
+                },
+                "media_type_id": {
+                    "type": "string"
+                },
+                "ownership": {
+                    "description": "Ownership is where the book stands in relation to the caller: shelf,\nwishlist, suggested, or gap for a volume missing from a run they hold\npart of. Set by the list; a single-book read always means shelf.",
+                    "type": "string"
+                },
+                "publish_year": {
+                    "type": "integer"
+                },
+                "publisher": {
+                    "type": "string"
+                },
+                "series": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.SeriesRef"
+                    }
+                },
+                "shelves": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.ShelfRef"
+                    }
+                },
+                "subtitle": {
+                    "type": "string"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_fireball1725_librarium-api_internal_api_responses.TagRef"
+                    }
+                },
+                "title": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "user_progress_pct": {
+                    "description": "UserProgressPct is the caller's reading progress 0-100 (0 = none).",
+                    "type": "number"
+                },
+                "user_rating": {
+                    "description": "UserRating is the caller's rating (1-10 half-star integer; 0 = none).",
+                    "type": "integer"
                 }
             }
         },

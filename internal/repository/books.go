@@ -366,6 +366,17 @@ func (r *BookRepo) EnsureBookContributor(ctx context.Context, tx pgx.Tx, bookID,
 // active_loan_count) that mirror the list endpoint. Pass uuid.Nil for
 // internal lookups that don't need them.
 func (r *BookRepo) FindByID(ctx context.Context, id uuid.UUID, callerID uuid.UUID, libraryID uuid.UUID) (*models.Book, error) {
+	return r.findByID(ctx, r.db, id, callerID, libraryID)
+}
+
+// FindByIDInTx reads the response before committing the write that produced it.
+func (r *BookRepo) FindByIDInTx(ctx context.Context, tx pgx.Tx, id, callerID, libraryID uuid.UUID) (*models.Book, error) {
+	return r.findByID(ctx, tx, id, callerID, libraryID)
+}
+
+func (r *BookRepo) findByID(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id, callerID, libraryID uuid.UUID) (*models.Book, error) {
 	args := []any{id}
 	callerArg := 0
 	loanLibraryArg := 0
@@ -380,7 +391,7 @@ func (r *BookRepo) FindByID(ctx context.Context, id uuid.UUID, callerID uuid.UUI
 
 	q := booksSelect(callerArg, loanLibraryArg, false, false) + ` WHERE b.id = $1`
 
-	book, err := scanBook(r.db.QueryRow(ctx, q, args...))
+	book, err := scanBook(db.QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
