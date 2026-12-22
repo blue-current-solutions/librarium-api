@@ -63,6 +63,10 @@ type SeriesRef struct {
 	SeriesID   uuid.UUID `json:"series_id"`
 	SeriesName string    `json:"series_name"`
 	Position   float64   `json:"position"`
+	// PositionEnd is the last volume the book covers in this series, for an
+	// omnibus. Null on an ordinary book.
+	PositionEnd       *float64 `json:"position_end"`
+	StoredPositionEnd *float64 `json:"stored_position_end"`
 }
 
 // ShelfRef is a shelf reference embedded in a book response.
@@ -340,12 +344,14 @@ type SeriesEntryResponse struct {
 	Position float64 `json:"position"`
 	// PositionEnd is the last volume a container covers. Null on an ordinary
 	// book, which occupies one position rather than a span.
-	PositionEnd  *float64         `json:"position_end"`
-	BookID       uuid.UUID        `json:"book_id"`
-	Title        string           `json:"title"`
-	Subtitle     string           `json:"subtitle"`
-	MediaType    string           `json:"media_type"`
-	Contributors []ContributorRef `json:"contributors"`
+	PositionEnd        *float64         `json:"position_end"`
+	StoredPositionEnd  *float64         `json:"stored_position_end"`
+	ContainedPositions []float64        `json:"contained_positions"`
+	BookID             uuid.UUID        `json:"book_id"`
+	Title              string           `json:"title"`
+	Subtitle           string           `json:"subtitle"`
+	MediaType          string           `json:"media_type"`
+	Contributors       []ContributorRef `json:"contributors"`
 }
 
 // SeriesVolumeResponse is an upcoming/released volume from an external source.

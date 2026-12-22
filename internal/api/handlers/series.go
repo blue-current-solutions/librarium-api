@@ -6,6 +6,7 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -234,13 +235,13 @@ func (h *SeriesHandler) ListSeriesBooks(w http.ResponseWriter, r *http.Request) 
 // UpsertSeriesBook godoc
 //
 // @Summary     Add or update a book in a series
-// @Description Sets the position of a book within a series (insert or update). An omitted `arc_id` keeps any existing assignment; for a new membership it infers an arc only when exactly one bounded range covers the start. Pass an arc UUID to assign it explicitly, or an empty string to leave it Unsorted.
+// @Description Sets the position of a book within a series. An omitted `arc_id` preserves existing assignments and infers an arc only for a new membership where exactly one bounded range covers its start. Pass a UUID to assign or an empty string to clear. For `position_end`, a number sets the end, null clears it, and omission keeps it unless the start moves to or past it. Start and end are rounded to one decimal before comparison; equal means no span.
 // @Tags        series
 // @Accept      json
 // @Security    BearerAuth
 // @Param       library_id  path  string  true  "Library UUID"
 // @Param       series_id   path  string  true  "Series UUID"
-// @Param       body        body  object{book_id=string,position=number,arc_id=string}  true  "Book position and optional arc"
+// @Param       body        body  object{book_id=string,position=number,position_end=number,arc_id=string}  true  "Book position, optional end volume and optional arc"
 // @Success     204
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
@@ -252,13 +253,16 @@ func (h *SeriesHandler) UpsertSeriesBook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// arc_id semantics:
-	//   field absent       → leave existing arc assignment untouched
+	//   field absent       → preserve existing assignments or infer on insert
 	//   "" (empty string)  → clear the arc assignment
 	//   "<uuid>"           → assign to that arc
+	// position_end has the same three states, which is why it is read raw:
+	// a *float64 cannot tell a field left out from one sent as null.
 	var body struct {
-		BookID   string  `json:"book_id"`
-		Position float64 `json:"position"`
-		ArcID    *string `json:"arc_id,omitempty"`
+		BookID      string          `json:"book_id"`
+		Position    float64         `json:"position"`
+		PositionEnd json.RawMessage `json:"position_end,omitempty"`
+		ArcID       *string         `json:"arc_id,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		respond.Error(w, http.StatusBadRequest, "invalid request body")
@@ -267,6 +271,11 @@ func (h *SeriesHandler) UpsertSeriesBook(w http.ResponseWriter, r *http.Request)
 	bookID, err := uuid.Parse(body.BookID)
 	if err != nil {
 		respond.Error(w, http.StatusBadRequest, "invalid book_id")
+		return
+	}
+	end, err := decodeSpanEnd(body.PositionEnd)
+	if err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid position_end")
 		return
 	}
 	var arcID *uuid.UUID
@@ -283,11 +292,34 @@ func (h *SeriesHandler) UpsertSeriesBook(w http.ResponseWriter, r *http.Request)
 			arcID = &parsed
 		}
 	}
-	if err := h.svc.UpsertSeriesBook(r.Context(), seriesID, bookID, body.Position, arcID); err != nil {
+	if err := h.svc.UpsertSeriesBook(r.Context(), seriesID, bookID, body.Position, end, arcID); err != nil {
+		if errors.Is(err, repository.ErrSpanEndsBeforeStart) || errors.Is(err, repository.ErrInvalidSeriesPosition) {
+			respond.Error(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		respond.ServerError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// decodeSpanEnd reads position_end off an upsert body.
+//
+// Absent leaves the stored end alone, so a client that only moves a book or
+// files it under an arc cannot wipe an omnibus span it never showed. Null
+// clears it. A number sets it.
+func decodeSpanEnd(raw json.RawMessage) (repository.SpanEnd, error) {
+	if len(raw) == 0 {
+		return repository.SpanEnd{}, nil
+	}
+	if string(raw) == "null" {
+		return repository.SpanEnd{Set: true}, nil
+	}
+	var v float64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return repository.SpanEnd{}, fmt.Errorf("reading position_end: %w", err)
+	}
+	return repository.SpanEnd{Set: true, Value: &v}, nil
 }
 
 // ─── Arcs ──────────────────────────────────────────────────────────────────────
@@ -437,7 +469,7 @@ func (h *SeriesHandler) DeleteSeriesArc(w http.ResponseWriter, r *http.Request) 
 // @Security    BearerAuth
 // @Param       library_id  path      string  true  "Library UUID"
 // @Param       book_id     path      string  true  "Book UUID"
-// @Success     200  {array}   object{series_id=string,series_name=string,position=number}
+// @Success     200  {array}   object{series_id=string,series_name=string,position=number,position_end=number,stored_position_end=number}
 // @Failure     400  {object}  object{error=string}
 // @Failure     401  {object}  object{error=string}
 // @Router      /libraries/{library_id}/books/{book_id}/series [get]
@@ -460,9 +492,11 @@ func (h *SeriesHandler) GetBookSeries(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(refs))
 	for _, ref := range refs {
 		out = append(out, map[string]any{
-			"series_id":   ref.SeriesID,
-			"series_name": ref.SeriesName,
-			"position":    ref.Position,
+			"series_id":           ref.SeriesID,
+			"series_name":         ref.SeriesName,
+			"position":            ref.Position,
+			"position_end":        ref.PositionEnd,
+			"stored_position_end": ref.StoredPositionEnd,
 		})
 	}
 	respond.JSON(w, http.StatusOK, out)
@@ -1034,12 +1068,14 @@ func seriesEntryBody(e *models.SeriesEntry) map[string]any {
 		"position": e.Position,
 		// Only when it means something. Sending 0 on every ordinary book asks
 		// a client to know that 0 means "no span" rather than "ends at zero".
-		"position_end": nil,
-		"book_id":      e.BookID,
-		"title":        e.Title,
-		"subtitle":     e.Subtitle,
-		"media_type":   e.MediaType,
-		"cover_url":    coverURL,
+		"position_end":        nil,
+		"stored_position_end": e.StoredPositionEnd,
+		"contained_positions": e.ContainedPositions,
+		"book_id":             e.BookID,
+		"title":               e.Title,
+		"subtitle":            e.Subtitle,
+		"media_type":          e.MediaType,
+		"cover_url":           coverURL,
 		// So a client can draw a volume nobody has differently from one on the
 		// shelf. A series lists the whole run, gaps included.
 		"held":             e.Held,

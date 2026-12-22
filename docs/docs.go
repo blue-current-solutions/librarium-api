@@ -8829,11 +8829,17 @@ const docTemplate = `{
                                     "position": {
                                         "type": "number"
                                     },
+                                    "position_end": {
+                                        "type": "number"
+                                    },
                                     "series_id": {
                                         "type": "string"
                                     },
                                     "series_name": {
                                         "type": "string"
+                                    },
+                                    "stored_position_end": {
+                                        "type": "number"
                                     }
                                 }
                             }
@@ -12035,7 +12041,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Sets the position of a book within a series (insert or update). An omitted ` + "`" + `arc_id` + "`" + ` keeps any existing assignment; for a new membership it infers an arc only when exactly one bounded range covers the start. Pass an arc UUID to assign it explicitly, or an empty string to leave it Unsorted.",
+                "description": "Sets the position of a book within a series. An omitted ` + "`" + `arc_id` + "`" + ` preserves existing assignments and infers an arc only for a new membership where exactly one bounded range covers its start. Pass a UUID to assign or an empty string to clear. For ` + "`" + `position_end` + "`" + `, a number sets the end, null clears it, and omission keeps it unless the start moves to or past it. Start and end are rounded to one decimal before comparison; equal means no span.",
                 "consumes": [
                     "application/json"
                 ],
@@ -12059,7 +12065,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Book position and optional arc",
+                        "description": "Book position, optional end volume and optional arc",
                         "name": "body",
                         "in": "body",
                         "required": true,
@@ -12073,6 +12079,9 @@ const docTemplate = `{
                                     "type": "string"
                                 },
                                 "position": {
+                                    "type": "number"
+                                },
+                                "position_end": {
                                     "type": "number"
                                 }
                             }
@@ -18053,6 +18062,12 @@ const docTemplate = `{
                 "book_id": {
                     "type": "string"
                 },
+                "contained_positions": {
+                    "type": "array",
+                    "items": {
+                        "type": "number"
+                    }
+                },
                 "contributors": {
                     "type": "array",
                     "items": {
@@ -18069,6 +18084,9 @@ const docTemplate = `{
                     "description": "PositionEnd is the last volume a container covers. Null on an ordinary\nbook, which occupies one position rather than a span.",
                     "type": "number"
                 },
+                "stored_position_end": {
+                    "type": "number"
+                },
                 "subtitle": {
                     "type": "string"
                 },
@@ -18083,11 +18101,18 @@ const docTemplate = `{
                 "position": {
                     "type": "number"
                 },
+                "position_end": {
+                    "description": "PositionEnd is the last volume the book covers in this series, for an\nomnibus. Null on an ordinary book.",
+                    "type": "number"
+                },
                 "series_id": {
                     "type": "string"
                 },
                 "series_name": {
                     "type": "string"
+                },
+                "stored_position_end": {
+                    "type": "number"
                 }
             }
         },

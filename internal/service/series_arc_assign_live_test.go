@@ -108,7 +108,7 @@ func TestSeriesArcRangesAssignUnsortedBooks(t *testing.T) {
 
 	// Books already in the series before any arc exists.
 	for _, n := range []int{1, 2, 3, 7, 13, 14, 15, 17, 21, 30} {
-		if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[n], float64(n), nil); err != nil {
+		if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[n], float64(n), repository.SpanEnd{}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -117,7 +117,7 @@ func TestSeriesArcRangesAssignUnsortedBooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Vol 2 is placed in Second Saga by hand, out of its range.
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[2], 2, &second.ID); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[2], 2, repository.SpanEnd{}, &second.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -134,22 +134,22 @@ func TestSeriesArcRangesAssignUnsortedBooks(t *testing.T) {
 	expect("arc created earlier", 7, nil)
 
 	// Adding a book inside a range files it; outside every range leaves it.
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[9], 9, nil); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[9], 9, repository.SpanEnd{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("add book in range", 9, &second.ID)
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[12], 12, nil); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[12], 12, repository.SpanEnd{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("add book out of range", 12, nil)
 
 	// An explicit clear wins, and re-saving the same position (what the book
 	// edit form does) doesn't undo it.
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[3], 3, &uuid.Nil); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[3], 3, repository.SpanEnd{}, &uuid.Nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("explicit clear", 3, nil)
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[3], 3, nil); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[3], 3, repository.SpanEnd{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("re-save same position", 3, nil)
@@ -170,19 +170,19 @@ func TestSeriesArcRangesAssignUnsortedBooks(t *testing.T) {
 	if _, err := svc.CreateSeriesArc(ctx, ser.ID, SeriesArcRequest{Name: "Overlap", Position: 3, VolStart: f(4), VolEnd: f(8)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[4], 4, nil); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[4], 4, repository.SpanEnd{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("overlapping ranges", 4, nil)
 
 	// Moving a previously cleared book does not implicitly reassign it.
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[3], 2.5, nil); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[3], 2.5, repository.SpanEnd{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	expect("move into range", 3, nil)
 
 	i := func(n int) *int { return &n }
-	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[17], 17, &first.ID); err != nil {
+	if err := svc.UpsertSeriesBook(ctx, ser.ID, vol[17], 17, repository.SpanEnd{}, &first.ID); err != nil {
 		t.Fatal(err)
 	}
 	// No opt-in: leave existing NULLs alone even when the new arc matches.
