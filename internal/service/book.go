@@ -495,9 +495,8 @@ func (s *BookService) UpdateBook(ctx context.Context, id uuid.UUID, req BookRequ
 	return s.books.FindByID(ctx, id, uuid.Nil, uuid.Nil)
 }
 
-// DeleteBook permanently deletes a book. Cascades through copies,
-// book_editions, user_book_interactions, loans, ai_suggestions, and every
-// other FK that references the book. Admin-only at the handler layer.
+// DeleteBook purges only an unheld book without attached stored media.
+// Admin-only at the handler layer.
 func (s *BookService) DeleteBook(ctx context.Context, id uuid.UUID) error {
 	return s.books.Delete(ctx, id)
 }
@@ -741,29 +740,35 @@ func (s *BookService) StoreCoverFromUpload(ctx context.Context, bookID, callerID
 }
 
 func (s *BookService) storeCover(ctx context.Context, bookID, callerID uuid.UUID, data []byte, mimeType, sourceURL string) error {
+	// Hold the same book lock as the purge, from before filesystem work to
+	// commit. Replacement must not expose a gap without a cover record.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning cover storage: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.books.LockForUpdate(ctx, tx, bookID); err != nil {
+		return err
+	}
+	covers := s.covers.WithTx(tx)
+	existing, err := covers.DeleteByEntityID(ctx, "book", bookID)
+	if err != nil {
+		return fmt.Errorf("removing old cover records: %w", err)
+	}
+
 	dir := s.coverDir(bookID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating cover dir: %w", err)
 	}
-
-	// Delete existing covers from disk
-	existing, err := s.covers.DeleteByEntityID(ctx, "book", bookID)
-	if err != nil {
-		return fmt.Errorf("removing old cover records: %w", err)
-	}
-	for _, fn := range existing {
-		_ = os.Remove(filepath.Join(dir, fn))
-	}
-
 	coverID := uuid.New()
 	filename := coverID.String() + extForMime(mimeType)
 	filePath := filepath.Join(dir, filename)
 	if err := os.WriteFile(filePath, data, 0o644); err != nil {
+		_ = os.Remove(filePath)
 		return fmt.Errorf("writing cover file: %w", err)
 	}
 
-	now := time.Now()
-	if err := s.covers.Insert(ctx, &models.CoverImage{
+	if err := covers.Insert(ctx, &models.CoverImage{
 		ID:         coverID,
 		EntityType: "book",
 		EntityID:   bookID,
@@ -773,13 +778,25 @@ func (s *BookService) storeCover(ctx context.Context, bookID, callerID uuid.UUID
 		IsPrimary:  true,
 		SourceURL:  sourceURL,
 		CreatedBy:  &callerID,
-		CreatedAt:  now,
+		CreatedAt:  time.Now(),
 	}); err != nil {
+		_ = os.Remove(filePath)
 		return err
 	}
-	// Bump books.updated_at so polling clients detect the cover change
-	// and the cache-busting URL version in the API response changes.
-	return s.books.Touch(ctx, bookID)
+	// Bump the cache-busting timestamp in the same transaction.
+	if err := s.books.Touch(ctx, tx, bookID); err != nil {
+		_ = os.Remove(filePath)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		// The outcome can be unknown after a connection failure; keep the
+		// file rather than risk removing a committed cover.
+		return fmt.Errorf("committing cover storage: %w", err)
+	}
+	for _, fn := range existing {
+		_ = os.Remove(filepath.Join(dir, fn))
+	}
+	return nil
 }
 
 // DeleteBookCover removes all covers for a book from disk and the database.

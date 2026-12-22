@@ -1882,9 +1882,11 @@ paths:
   /admin/books/{book_id}:
     delete:
       description: |-
-        Permanently deletes the books row and cascades through all
-        libraries, editions, user interactions, loans, and any other
-        references. Use with care.
+        Permanently deletes a book only if no library still holds a copy
+        and it has no attached stored media (covers, copy photos, or
+        edition files, including ebooks and audiobooks). Either blocker
+        returns 409 without purging any rows. On success, removed copies
+        and their loans are purged with the book. No files are deleted.
       parameters:
       - description: Book UUID
         in: path
@@ -1917,6 +1919,13 @@ paths:
             type: object
         "404":
           description: Not Found
+          schema:
+            properties:
+              error:
+                type: string
+            type: object
+        "409":
+          description: Conflict
           schema:
             properties:
               error:

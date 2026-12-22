@@ -30,7 +30,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Permanently deletes the books row and cascades through all\nlibraries, editions, user interactions, loans, and any other\nreferences. Use with care.",
+                "description": "Permanently deletes a book only if no library still holds a copy\nand it has no attached stored media (covers, copy photos, or\nedition files, including ebooks and audiobooks). Either blocker\nreturns 409 without purging any rows. On success, removed copies\nand their loans are purged with the book. No files are deleted.",
                 "tags": [
                     "admin"
                 ],
@@ -83,6 +83,17 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "error": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "type": "object",
                             "properties": {

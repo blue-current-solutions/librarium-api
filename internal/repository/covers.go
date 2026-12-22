@@ -11,13 +11,21 @@ import (
 	"github.com/fireball1725/librarium-api/internal/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type CoverRepo struct {
-	db *pgxpool.Pool
+	db interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}
 }
+
+// WithTx binds cover operations to the caller's transaction.
+func (r *CoverRepo) WithTx(tx pgx.Tx) *CoverRepo { return &CoverRepo{db: tx} }
 
 func NewCoverRepo(db *pgxpool.Pool) *CoverRepo {
 	return &CoverRepo{db: db}

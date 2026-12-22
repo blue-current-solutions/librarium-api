@@ -656,9 +656,11 @@ func (h *BookHandler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 // AdminDeleteBook godoc
 //
 // @Summary     Delete a book entirely (admin only)
-// @Description Permanently deletes the books row and cascades through all
-// @Description libraries, editions, user interactions, loans, and any other
-// @Description references. Use with care.
+// @Description Permanently deletes a book only if no library still holds a copy
+// @Description and it has no attached stored media (covers, copy photos, or
+// @Description edition files, including ebooks and audiobooks). Either blocker
+// @Description returns 409 without purging any rows. On success, removed copies
+// @Description and their loans are purged with the book. No files are deleted.
 // @Tags        admin
 // @Security    BearerAuth
 // @Param       book_id  path  string  true  "Book UUID"
@@ -667,6 +669,7 @@ func (h *BookHandler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 // @Failure     401  {object}  object{error=string}
 // @Failure     403  {object}  object{error=string}
 // @Failure     404  {object}  object{error=string}
+// @Failure     409  {object}  object{error=string}
 // @Router      /admin/books/{book_id} [delete]
 func (h *BookHandler) AdminDeleteBook(w http.ResponseWriter, r *http.Request) {
 	bookID, err := uuid.Parse(r.PathValue("book_id"))
@@ -674,11 +677,17 @@ func (h *BookHandler) AdminDeleteBook(w http.ResponseWriter, r *http.Request) {
 		respond.Error(w, http.StatusBadRequest, "invalid book id")
 		return
 	}
-	if err := h.svc.DeleteBook(r.Context(), bookID); errors.Is(err, repository.ErrNotFound) {
-		respond.Error(w, http.StatusNotFound, "book not found")
-		return
-	} else if err != nil {
-		respond.ServerError(w, r, err)
+	if err := h.svc.DeleteBook(r.Context(), bookID); err != nil {
+		switch {
+		case errors.Is(err, repository.ErrNotFound):
+			respond.Error(w, http.StatusNotFound, "book not found")
+		case errors.Is(err, repository.ErrInUse):
+			respond.Error(w, http.StatusConflict, "book is still held by a library: remove it from every library first")
+		case errors.Is(err, repository.ErrBookHasStoredMedia):
+			respond.Error(w, http.StatusConflict, "book has attached stored media and cannot be deleted (covers, copy photos, or edition files)")
+		default:
+			respond.ServerError(w, r, err)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

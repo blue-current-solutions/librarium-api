@@ -1224,20 +1224,85 @@ func (r *BookRepo) UpdateDescription(ctx context.Context, id uuid.UUID, descript
 	return nil
 }
 
-// Touch bumps updated_at on the book row (the DB trigger sets it to NOW()).
-// Used to ensure cover changes are visible to change-detection fingerprinting.
-func (r *BookRepo) Touch(ctx context.Context, id uuid.UUID) error {
-	_, err := r.db.Exec(ctx, `UPDATE books SET updated_at = NOW() WHERE id = $1`, id)
+// Touch bumps updated_at so cover changes are visible to polling clients.
+func (r *BookRepo) Touch(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	_, err := tx.Exec(ctx, `UPDATE books SET updated_at = NOW() WHERE id = $1`, id)
 	return err
 }
 
+// LockForUpdate serializes book-cover writes with a book purge.
+func (r *BookRepo) LockForUpdate(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM books WHERE id = $1 FOR UPDATE`, id).Scan(&locked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("locking book: %w", err)
+	}
+	return nil
+}
+
+// Delete permanently removes a work only if no library holds it and it has
+// no stored media. The purge changes database rows only, never files.
 func (r *BookRepo) Delete(ctx context.Context, id uuid.UUID) error {
-	result, err := r.db.Exec(ctx, `DELETE FROM books WHERE id = $1`, id)
+	// Each guard must see writes committed by transactions we waited for
+	// while acquiring locks. In particular, the media check is a new snapshot.
+	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
+		return fmt.Errorf("beginning book delete: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := r.LockForUpdate(ctx, tx, id); err != nil {
+		return err
+	}
+
+	// The book lock prevents new copies and editions. Lock existing copies
+	// too, so a restore or photo attachment cannot race the guards. The
+	// aggregate reads every locked row, including already removed copies.
+	var live bool
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(bool_or(deleted_at IS NULL), false)
+		FROM (SELECT deleted_at FROM copies WHERE book_id = $1 ORDER BY id FOR UPDATE) locked_copies`, id,
+	).Scan(&live); err != nil {
+		return fmt.Errorf("locking and checking copies: %w", err)
+	}
+	if live {
+		return ErrInUse
+	}
+
+	// Edition files and edition-linked covers need a key-share lock on
+	// the edition to attach. Polymorphic covers take the equivalent lock
+	// in the database trigger. Check media only after all targets are locked.
+	if _, err := tx.Exec(ctx, `SELECT id FROM book_editions WHERE book_id = $1 ORDER BY id FOR UPDATE`, id); err != nil {
+		return fmt.Errorf("locking editions: %w", err)
+	}
+
+	var hasMedia bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM cover_images WHERE entity_type = 'book' AND entity_id = $1)
+		    OR EXISTS (SELECT 1 FROM book_editions e JOIN cover_images ci
+		                 ON ci.edition_id = e.id OR (ci.entity_type = 'edition' AND ci.entity_id = e.id)
+		                WHERE e.book_id = $1)
+		    OR EXISTS (SELECT 1 FROM book_editions e JOIN edition_files f ON f.edition_id = e.id WHERE e.book_id = $1)
+		    OR EXISTS (SELECT 1 FROM copies c JOIN copy_photos p ON p.copy_id = c.id WHERE c.book_id = $1)`, id,
+	).Scan(&hasMedia); err != nil {
+		return fmt.Errorf("checking attached book media: %w", err)
+	}
+	if hasMedia {
+		return ErrBookHasStoredMedia
+	}
+
+	// copies.book_id is ON DELETE RESTRICT. Only removed copies are
+	// eligible, and all guards above run before either DELETE.
+	if _, err := tx.Exec(ctx, `DELETE FROM copies WHERE book_id = $1 AND deleted_at IS NOT NULL`, id); err != nil {
+		return fmt.Errorf("purging removed copies: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM books WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("deleting book: %w", err)
 	}
-	if result.RowsAffected() == 0 {
-		return ErrNotFound
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing book delete: %w", err)
 	}
 	return nil
 }
